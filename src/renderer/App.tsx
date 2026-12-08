@@ -5,7 +5,8 @@ import type {
   AttentionItem,
   NotchDragState,
   OrcaSnapshot,
-  PromptOption
+  PromptOption,
+  WorkingItem
 } from '@shared/types'
 import { playSound } from './sound'
 
@@ -13,6 +14,7 @@ const EMPTY_SNAPSHOT: OrcaSnapshot = {
   connection: 'connected',
   orcaVisible: null,
   items: [],
+  working: [],
   workingCount: 0,
   agentCount: 0,
   color: 'grey',
@@ -24,7 +26,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   position: { displayId: null, edge: 'top', offset: 0.5 },
   launchAtLogin: false,
   sound: true,
-  alwaysShow: false
+  alwaysShow: false,
+  remind: true,
+  followCursor: true
 }
 
 /** Pointer travel before a press on the pill becomes a drag instead of a click. */
@@ -53,9 +57,13 @@ function pillLabel(snapshot: OrcaSnapshot): string {
   if (snapshot.connection === 'cli-missing') return 'Orca not found'
   if (snapshot.connection === 'not-running') return 'Orca is closed'
   if (snapshot.connection === 'error') return 'Cannot reach Orca'
-  const needsYou = snapshot.items.filter((item) => item.kind === 'needs-you').length
+  const count = (kind: AttentionItem['kind']): number =>
+    snapshot.items.filter((item) => item.kind === kind).length
+  const needsYou = count('needs-you')
   if (needsYou > 0) return needsYou === 1 ? 'Needs you' : `${needsYou} need you`
-  const ready = snapshot.items.length
+  const failed = count('failed')
+  if (failed > 0) return failed === 1 ? 'Failed' : `${failed} failed`
+  const ready = count('ready')
   if (ready > 0) return ready === 1 ? 'Ready' : `${ready} ready`
   if (snapshot.workingCount > 0) return 'Working'
   return 'All quiet'
@@ -191,7 +199,7 @@ function Card({
         <button type="button" className="link" disabled={busy !== null} onClick={open}>
           Open in Orca ↗
         </button>
-        {item.kind === 'ready' && (
+        {item.kind !== 'needs-you' && (
           <button
             type="button"
             className="link dim"
@@ -205,6 +213,34 @@ function Card({
   )
 }
 
+/** One agent that is mid-turn. Clicking it goes to its terminal, same as a card. */
+function WorkingRow({
+  item,
+  now,
+  onOpen
+}: {
+  item: WorkingItem
+  now: number
+  onOpen: (paneKey: string) => void
+}): React.JSX.Element {
+  return (
+    <button
+      type="button"
+      className="working-row"
+      title="Open in Orca"
+      onClick={() => onOpen(item.paneKey)}
+    >
+      <span className="dot" />
+      <span className="card-where">
+        <strong>{item.workspace}</strong>
+        {item.title && <span>{item.title}</span>}
+      </span>
+      <span className="card-age">{agentName(item.agent)} · {age(item.since, now)}</span>
+      {item.activity && <span className="working-activity">{item.activity}</span>}
+    </button>
+  )
+}
+
 export function App(): React.JSX.Element {
   const [snapshot, setSnapshot] = useState<OrcaSnapshot>(EMPTY_SNAPSHOT)
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS)
@@ -212,7 +248,9 @@ export function App(): React.JSX.Element {
   const [drag, setDrag] = useState<NotchDragState | null>(null)
   const [turn, setTurn] = useState(0)
   const [turning, setTurning] = useState(false)
-  const [flash, setFlash] = useState<{ id: number; color: 'red' | 'green' } | null>(null)
+  const [flash, setFlash] = useState<{ id: number; color: 'red' | 'violet' | 'green' } | null>(
+    null
+  )
   const [panelHeight, setPanelHeight] = useState(120)
   const [now, setNow] = useState(() => Date.now())
 
@@ -229,6 +267,7 @@ export function App(): React.JSX.Element {
   const uprightRef = useRef(upright)
   const draggingRef = useRef(dragging)
   const openRef = useRef(open)
+  const emptyRef = useRef(true)
   const hoverLeaveTimerRef = useRef<number | null>(null)
   const interactiveReleaseTimerRef = useRef<number | null>(null)
   const turnSequenceRef = useRef(0)
@@ -259,7 +298,10 @@ export function App(): React.JSX.Element {
       playSound(cue.kind)
       // The sound says something happened; the flash says where to look.
       if (!openRef.current) {
-        setFlash({ id: cue.id, color: cue.kind === 'needs-you' ? 'red' : 'green' })
+        setFlash({
+          id: cue.id,
+          color: cue.kind === 'ready' ? 'green' : cue.kind === 'failed' ? 'violet' : 'red'
+        })
       }
     })
     const unsubExpand = window.notch.onForceExpand(() => setExpanded(true))
@@ -282,6 +324,22 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     openRef.current = open
   }, [open])
+
+  useEffect(() => {
+    emptyRef.current = snapshot.items.length === 0
+  }, [snapshot.items.length])
+
+  const openOrca = useCallback((): void => {
+    void window.notch.openOrca().then((result) => {
+      if (result.ok) setExpanded(false)
+    })
+  }, [])
+
+  const openPane = useCallback((paneKey: string): void => {
+    void window.notch.openItem(paneKey).then((result) => {
+      if (result.ok) setExpanded(false)
+    })
+  }, [])
 
   useEffect(() => {
     draggingRef.current = dragging
@@ -471,7 +529,12 @@ export function App(): React.JSX.Element {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId)
     }
-    if (!gesture.started) return
+    if (!gesture.started) {
+      // A plain click. With cards showing, each card is its own way into Orca;
+      // with none, the pill is the only thing there is to click.
+      if (emptyRef.current && event.type === 'pointerup') openOrca()
+      return
+    }
     window.notch.dragNotch({ phase: 'end', screenX: event.screenX, screenY: event.screenY })
   }
 
@@ -481,7 +544,7 @@ export function App(): React.JSX.Element {
     ? snapshot.connection === 'cli-missing'
       ? 'Notch needs Orca installed to have anything to watch.'
       : snapshot.connection === 'not-running'
-        ? 'Notch will pick up again when Orca starts.'
+        ? 'Orca is not running.'
         : snapshot.error ?? 'Orca did not answer. Trying again shortly.'
     : null
 
@@ -548,23 +611,34 @@ export function App(): React.JSX.Element {
               ))}
 
               {snapshot.items.length === 0 && (
-                <p className="empty">
-                  {status ?? (working > 0
-                    ? 'Nothing needs you. You will hear a ping when one finishes or asks.'
-                    : 'Nothing needs you.')}
-                </p>
+                <button type="button" className="empty" onClick={openOrca}>
+                  <span>{status ?? 'Nothing needs you.'}</span>
+                  <span className="empty-action">
+                    {snapshot.connection === 'not-running' ? 'Start Orca ↗' : 'Open Orca ↗'}
+                  </span>
+                </button>
               )}
               {snapshot.items.length > 0 && status && <p className="empty small">{status}</p>}
+
+              {snapshot.working.length > 0 && (
+                <section className="working">
+                  <h2 className="section-label">Still working</h2>
+                  {snapshot.working.map((item) => (
+                    <WorkingRow key={item.paneKey} item={item} now={now} onOpen={openPane} />
+                  ))}
+                </section>
+              )}
 
               <footer className="panel-footer">
                 <span className="footer-status">
                   {offline
                     ? 'Orca offline'
-                    : working > 0
-                      ? `${working} still working`
-                      : `${snapshot.agentCount} agent${snapshot.agentCount === 1 ? '' : 's'} idle`}
+                    : `${snapshot.agentCount} agent${snapshot.agentCount === 1 ? '' : 's'}`}
                 </span>
                 <span className="footer-actions">
+                  <button type="button" className="link dim" onClick={openOrca}>
+                    Open Orca ↗
+                  </button>
                   <button
                     type="button"
                     className="link dim"

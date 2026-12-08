@@ -13,7 +13,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   launchAtLogin: false,
   sound: true,
-  alwaysShow: false
+  alwaysShow: false,
+  remind: true,
+  followCursor: true
 }
 
 /**
@@ -54,7 +56,10 @@ function normalize(raw: unknown, current = DEFAULT_SETTINGS): AppSettings {
     launchAtLogin:
       typeof value.launchAtLogin === 'boolean' ? value.launchAtLogin : current.launchAtLogin,
     sound: typeof value.sound === 'boolean' ? value.sound : current.sound,
-    alwaysShow: typeof value.alwaysShow === 'boolean' ? value.alwaysShow : current.alwaysShow
+    alwaysShow: typeof value.alwaysShow === 'boolean' ? value.alwaysShow : current.alwaysShow,
+    remind: typeof value.remind === 'boolean' ? value.remind : current.remind,
+    followCursor:
+      typeof value.followCursor === 'boolean' ? value.followCursor : current.followCursor
   }
 }
 

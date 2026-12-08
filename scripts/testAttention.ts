@@ -9,6 +9,10 @@
 import assert from 'node:assert/strict'
 import {
   AttentionTracker,
+  MAX_REMINDERS,
+  REMIND_AFTER_MS,
+  REMIND_EVERY_MS,
+  failedOf,
   phaseOf,
   tidyTitle,
   type RawAgent,
@@ -395,6 +399,159 @@ assert.equal(
     prompt: 'Rename the helper\nand update its callers'
   })])])
   assert.equal(out.items[0].title, 'Rename the helper')
+}
+
+// --- Failing ----------------------------------------------------------------
+
+// Captured: Claude Code started with a model name the API refused. Orca reports
+// the failure twice, as its own verdict and as the agent's error state.
+const refused = agent({
+  state: 'done',
+  stateStartedAt: 1796760573829,
+  lastAssistantMessage: null,
+  mainAgent: { outcome: 'failure' },
+  programStatus: {
+    state: 'error',
+    message:
+      "There's an issue with the selected model (claude-does-not-exist-9). It may not exist or you may not have access to it. Run /model to pick a different model.",
+    // Slightly *before* the hook state: an error must not need to be the newer report.
+    observedAt: 1796760573753
+  }
+})
+assert.equal(phaseOf(refused), 'done')
+assert.equal(failedOf(refused), true)
+assert.equal(failedOf(agent({ state: 'done', mainAgent: { outcome: 'failure' } })), true, "Orca's verdict alone is enough")
+assert.equal(failedOf(agent({ state: 'done', programStatus: { state: 'error' } })), true, "and so is the agent's own report")
+assert.equal(failedOf(agent({ state: 'done', mainAgent: { outcome: 'success' } })), false)
+assert.equal(failedOf(agent({ state: 'done', interrupted: true, mainAgent: { outcome: 'cancellation' } })), false, 'stopping it yourself is not a failure')
+assert.equal(failedOf(agent({ state: 'done' })), false)
+
+{
+  const tracker = new AttentionTracker()
+  const other = 'tab-2:leaf-2'
+  const third = 'tab-3:leaf-3'
+  hidden(tracker, [worktree([
+    agent({ state: 'working' }),
+    agent({ paneKey: other, state: 'working' }),
+    agent({ paneKey: third, state: 'working' })
+  ])], true)
+  const out = hidden(tracker, [worktree([
+    agent({ state: 'done', stateStartedAt: 9_000, lastAssistantMessage: 'All done.' }),
+    { ...refused, paneKey: other, stateStartedAt: 5_000 },
+    agent({ paneKey: third, state: 'waiting', stateStartedAt: 2_000 })
+  ])])
+  assert.deepEqual([...out.cues].sort(), ['failed', 'needs-you', 'ready'], 'a failure has its own sound')
+  assert.deepEqual(
+    out.items.map((item) => item.kind),
+    ['needs-you', 'failed', 'ready'],
+    'a failure ranks below a question and above an ordinary finish'
+  )
+  assert.match(out.items[1].detail, /^There's an issue with the selected model/, "the card says why, in the agent's words")
+
+  const again = hidden(tracker, [worktree([
+    agent({ state: 'done', stateStartedAt: 9_000 }),
+    { ...refused, paneKey: other, stateStartedAt: 5_000 },
+    agent({ paneKey: third, state: 'waiting', stateStartedAt: 2_000 })
+  ])])
+  assert.deepEqual(again.cues, [], 'and pings once')
+  assert.equal(again.items[1].kind, 'failed', 'it stays marked as a failure while listed')
+}
+
+// A failure with nothing to quote still says something.
+{
+  const tracker = new AttentionTracker()
+  hidden(tracker, [worktree([agent({ state: 'working' })])], true)
+  const out = hidden(tracker, [worktree([agent({ state: 'done', stateStartedAt: 2_000, mainAgent: { outcome: 'failure' } })])])
+  assert.equal(out.items[0].detail, 'The turn ended with an error.')
+}
+
+// --- Reminders ---------------------------------------------------------------
+
+{
+  const tracker = new AttentionTracker()
+  const waiting = [worktree([agent({ state: 'waiting', stateStartedAt: 500 })])]
+  const at = (now: number, patch: { orcaVisible?: boolean; quiet?: boolean; remind?: boolean } = {}) =>
+    tracker.update({ worktrees: waiting, orcaVisible: false, quiet: false, now, ...patch }).cues
+
+  hidden(tracker, [worktree([agent({ state: 'working' })])], true)
+  const t0 = 1_000_000
+  assert.deepEqual(at(t0), ['needs-you'])
+  assert.deepEqual(at(t0 + REMIND_AFTER_MS - 1), [], 'no reminder before its time')
+  assert.deepEqual(at(t0 + REMIND_AFTER_MS), ['reminder'], 'a question left waiting pings again')
+  assert.deepEqual(at(t0 + REMIND_AFTER_MS + 20_000), [], 'once, not on every refresh')
+  assert.deepEqual(at(t0 + REMIND_AFTER_MS + REMIND_EVERY_MS - 1), [])
+  assert.deepEqual(at(t0 + REMIND_AFTER_MS + REMIND_EVERY_MS), ['reminder'], 'then at a slower pace')
+
+  // Reminders give up eventually.
+  let last = t0 + REMIND_AFTER_MS + REMIND_EVERY_MS
+  let sent = 2
+  for (let step = 0; step < MAX_REMINDERS + 3; step += 1) {
+    last += REMIND_EVERY_MS
+    if (at(last).includes('reminder')) sent += 1
+  }
+  assert.equal(sent, MAX_REMINDERS, 'an unattended desk is not pinged forever')
+
+  // Seeing Orca resets the clock and the count: leaving again starts over.
+  assert.deepEqual(at(last + 1_000, { orcaVisible: true }), [])
+  assert.deepEqual(at(last + 2_000, { quiet: true }), [], 'the first read after leaving Orca is quiet')
+  assert.deepEqual(at(last + 2_000 + REMIND_AFTER_MS - 1), [])
+  assert.deepEqual(at(last + 2_000 + REMIND_AFTER_MS), ['reminder'], 'reminders resume after Orca goes out of view again')
+}
+
+// Turned off, a question pings once and never again.
+{
+  const tracker = new AttentionTracker()
+  const waiting = [worktree([agent({ state: 'waiting', stateStartedAt: 500 })])]
+  hidden(tracker, [worktree([agent({ state: 'working' })])], true)
+  assert.deepEqual(
+    tracker.update({ worktrees: waiting, orcaVisible: false, quiet: false, now: 1_000, remind: false }).cues,
+    ['needs-you']
+  )
+  assert.deepEqual(
+    tracker.update({ worktrees: waiting, orcaVisible: false, quiet: false, now: 1_000 + REMIND_AFTER_MS * 4, remind: false }).cues,
+    []
+  )
+}
+
+// A second prompt straight after the first is news, not a reminder.
+{
+  const tracker = new AttentionTracker()
+  hidden(tracker, [worktree([agent({ state: 'working' })])], true)
+  const first = tracker.update({ worktrees: [worktree([agent({ state: 'waiting', stateStartedAt: 500 })])], orcaVisible: false, quiet: false, now: 1_000 })
+  const second = tracker.update({ worktrees: [worktree([agent({ state: 'waiting', stateStartedAt: 900 })])], orcaVisible: false, quiet: false, now: 1_000 + REMIND_AFTER_MS })
+  assert.deepEqual(first.cues, ['needs-you'])
+  assert.deepEqual(second.cues, ['needs-you'], 'a new prompt replaces the reminder that was due')
+}
+
+// --- Still working -----------------------------------------------------------
+
+{
+  const tracker = new AttentionTracker()
+  const out = hidden(tracker, [
+    worktree([
+      agent({
+        state: 'working',
+        stateStartedAt: 9_000,
+        programStatus: { state: 'working', message: 'Reading help for terminal switch', observedAt: 9_500 }
+      })
+    ]),
+    worktree(
+      [agent({ paneKey: 'tab-2:leaf-2', agentType: 'codex', state: 'working', stateStartedAt: 4_000, toolName: 'Bash', toolInput: 'npm test' })],
+      { worktreeId: 'wt-2', displayName: 'Docs' }
+    ),
+    worktree([agent({ paneKey: 'tab-3:leaf-3', state: 'working', stateStartedAt: 7_000 })], { worktreeId: 'wt-3', displayName: 'Quiet' })
+  ], true)
+  assert.equal(out.workingCount, 3)
+  assert.deepEqual(
+    out.working.map((item) => [item.workspace, item.agent, item.activity]),
+    [
+      ['Docs', 'codex', 'Bash: npm test'],
+      ['Quiet', 'claude', ''],
+      ['Parser fix', 'claude', 'Reading help for terminal switch']
+    ],
+    'longest-running first; each says what it is doing if it can'
+  )
+  assert.deepEqual(out.items, [], 'working agents are not attention items')
 }
 
 // --- Titles -----------------------------------------------------------------

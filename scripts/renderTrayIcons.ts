@@ -4,7 +4,7 @@ import { app } from 'electron'
 import type { NotchColor } from '../src/shared/types'
 import { trayImage } from '../src/main/tray'
 
-const colors: NotchColor[] = ['green', 'yellow', 'red', 'grey']
+const colors: NotchColor[] = ['green', 'yellow', 'red', 'violet', 'grey']
 
 app.whenReady().then(() => {
   const output = join(__dirname, 'tray-icon-previews')

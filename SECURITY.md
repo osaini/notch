@@ -15,7 +15,7 @@ Orca. The commands it runs are fixed:
 | `orca terminal read --screen` | Read the menu an agent is showing |
 | `orca terminal send` | Type a menu option's number |
 | `orca terminal switch` | Show a terminal in Orca |
-| `orca open` | Ask Orca to show its window |
+| `orca open` | Ask Orca to show its window, starting it if it is not running |
 | `orca plugin dev load` | Install the plugin, when you ask it to |
 
 **It can type into a terminal, narrowly.** The only text Notch ever sends is a menu option's own
@@ -31,11 +31,15 @@ the same as pressing `1` in the terminal. Read the prompt before you click it.
 of a terminal that is waiting on you. That text stays in memory on your machine and is shown in the
 notch. It is never written to disk or sent anywhere.
 
+**It watches the cursor's position.** To hover-open, and to appear on the screen you are using.
+It does not watch what you click or type.
+
 **It watches window positions.** A PowerShell helper lists the top-level windows on your desktop,
 their positions and which process owns them, to work out whether Orca is covered. It reads no
 window contents and no titles other than whether a window has one.
 
-**It can bring Orca to the front.** Only when you click a card.
+**It can bring Orca to the front, or start it.** Only when you click: a card, a working agent,
+the pill when nothing is waiting, **Open Orca**, or the tray icon.
 
 ## What Notch cannot do
 

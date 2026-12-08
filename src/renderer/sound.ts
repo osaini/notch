@@ -1,12 +1,13 @@
 import type { SoundKind } from '@shared/types'
 
 /**
- * The two pings, synthesized rather than shipped as audio files.
+ * The pings, synthesized rather than shipped as audio files.
  *
  * They have to be told apart without looking, so they differ in shape and not
  * just pitch: "ready" is two soft notes that rise and ring out, the sound of
- * something finishing; "needs you" is the same note struck twice and then a
- * higher one, which reads as a question and is a little harder to ignore.
+ * something finishing; "failed" is the same shape falling; "needs you" is one
+ * note struck twice and then a higher one, which reads as a question and is a
+ * little harder to ignore; and a reminder is that question trailing off.
  */
 
 let context: AudioContext | null = null
@@ -56,6 +57,14 @@ export function playSound(kind: SoundKind): void {
     if (kind === 'ready') {
       strike(audio, 659.25, start, 0.5, 'sine', 0.16)
       strike(audio, 987.77, start + 0.15, 0.9, 'sine', 0.16)
+    } else if (kind === 'failed') {
+      // The mirror of "ready": the same two-note shape, falling instead of rising.
+      strike(audio, 587.33, start, 0.42, 'triangle', 0.18)
+      strike(audio, 392, start + 0.22, 1.0, 'triangle', 0.18)
+    } else if (kind === 'reminder') {
+      // The question again, without its last note and quieter: "still here".
+      strike(audio, 880, start, 0.22, 'triangle', 0.13)
+      strike(audio, 880, start + 0.19, 0.4, 'triangle', 0.13)
     } else {
       strike(audio, 880, start, 0.22, 'triangle', 0.2)
       strike(audio, 880, start + 0.19, 0.22, 'triangle', 0.2)

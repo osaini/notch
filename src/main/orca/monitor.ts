@@ -32,6 +32,12 @@ const POLL_QUIET_MS = 12_000
 const POLL_WITH_BRIDGE_MS = 20_000
 /** While the notch is off screen, nothing here is time-critical. */
 const POLL_UNWATCHED_MS = 60_000
+/**
+ * While the list is open. What each agent is doing changes without its status
+ * changing, so the plugin says nothing about it; someone reading the list
+ * should still see it move.
+ */
+const POLL_PANEL_OPEN_MS = 3_000
 /** How long a terminal's handle and title are trusted before re-listing. */
 const TERMINALS_TTL_MS = 30_000
 /** A menu is drawn a beat after the state flips, so the first read can miss it. */
@@ -52,7 +58,7 @@ interface MenuEntry {
 
 export class OrcaMonitor extends EventEmitter {
   private readonly tracker = new AttentionTracker()
-  private tracked: TrackerOutput = { items: [], workingCount: 0, agentCount: 0, cues: [] }
+  private tracked: TrackerOutput = emptyOutput()
   private readonly menus = new Map<string, MenuEntry>()
   private terminals = new Map<string, OrcaTerminal>()
   private terminalsAt = 0
@@ -63,6 +69,8 @@ export class OrcaMonitor extends EventEmitter {
   private quietNext = true
   private bridgeSeen = false
   private watched = false
+  private panelOpen = false
+  private remind = true
   private updatedAt = 0
 
   private timer: NodeJS.Timeout | null = null
@@ -98,6 +106,18 @@ export class OrcaMonitor extends EventEmitter {
     if (watched) this.schedule(0)
   }
 
+  /** Whether the list is open and being read. */
+  setPanelOpen(open: boolean): void {
+    if (this.panelOpen === open) return
+    this.panelOpen = open
+    if (open) this.schedule(0)
+  }
+
+  /** Whether unanswered questions are pinged again. */
+  setRemind(remind: boolean): void {
+    this.remind = remind
+  }
+
   setWindowState(state: OrcaWindowState): void {
     const previous = this.windowState
     if (previous === state) return
@@ -123,17 +143,24 @@ export class OrcaMonitor extends EventEmitter {
         menuState: item.kind === 'needs-you' ? entry?.state ?? 'loading' : 'none'
       }
     })
-    const color: NotchColor = items.some((item) => item.kind === 'needs-you')
+    const has = (kind: AttentionItem['kind']): boolean => items.some((item) => item.kind === kind)
+    const color: NotchColor = has('needs-you')
       ? 'red'
-      : items.length > 0
-        ? 'green'
-        : this.tracked.workingCount > 0
-          ? 'yellow'
-          : 'grey'
+      : has('failed')
+        ? 'violet'
+        : has('ready')
+          ? 'green'
+          : this.tracked.workingCount > 0
+            ? 'yellow'
+            : 'grey'
     return {
       connection: this.connection,
       orcaVisible: this.windowState === null ? null : this.windowState === 'visible',
       items,
+      working: this.tracked.working.map((item) => ({
+        ...item,
+        title: tidyTitle(this.terminals.get(item.paneKey)?.title, item.agent) || item.title
+      })),
       workingCount: this.tracked.workingCount,
       agentCount: this.tracked.agentCount,
       color,
@@ -163,6 +190,21 @@ export class OrcaMonitor extends EventEmitter {
       return raised === 'refused'
         ? { ok: false, message: 'Windows kept focus where it was. Orca is flashing in the taskbar.' }
         : { ok: true, message: 'Opened in Orca.' }
+    } catch (error) {
+      return { ok: false, message: describe(error) }
+    }
+  }
+
+  /** Brings Orca forward as it is, starting it if it is not running. */
+  async openOrca(): Promise<ActionResult> {
+    try {
+      const raised = await raiseOrcaWindow().catch(() => 'no-window' as const)
+      // No window: Orca is in the tray, or not running. `orca open` covers both.
+      if (raised === 'no-window') await this.cli.open()
+      this.schedule(0)
+      return raised === 'refused'
+        ? { ok: false, message: 'Windows kept focus where it was. Orca is flashing in the taskbar.' }
+        : { ok: true, message: 'Opened Orca.' }
     } catch (error) {
       return { ok: false, message: describe(error) }
     }
@@ -253,6 +295,7 @@ export class OrcaMonitor extends EventEmitter {
 
   private nextPollMs(): number {
     if (!this.watched) return POLL_UNWATCHED_MS
+    if (this.panelOpen && this.tracked.workingCount > 0) return POLL_PANEL_OPEN_MS
     if (this.bridgeSeen) return POLL_WITH_BRIDGE_MS
     const busy = this.tracked.workingCount > 0 || this.tracked.items.length > 0
     return busy ? POLL_ACTIVE_MS : POLL_QUIET_MS
@@ -288,11 +331,12 @@ export class OrcaMonitor extends EventEmitter {
       const next = this.tracker.update({
         worktrees,
         orcaVisible: this.windowState === 'visible',
-        quiet
+        quiet,
+        remind: this.remind
       })
       // Titles and handles come from a second command, fetched only when there
       // is something new to label. A stale list is not worth a spawn per refresh.
-      if (next.items.some((item) => !this.terminals.has(item.paneKey))) {
+      if ([...next.items, ...next.working].some((item) => !this.terminals.has(item.paneKey))) {
         await this.loadTerminals().catch(() => undefined)
       }
       this.tracked = next
@@ -322,7 +366,7 @@ export class OrcaMonitor extends EventEmitter {
   }
 
   private clear(): void {
-    this.tracked = { items: [], workingCount: 0, agentCount: 0, cues: [] }
+    this.tracked = emptyOutput()
     this.menus.clear()
   }
 
@@ -399,6 +443,10 @@ export class OrcaMonitor extends EventEmitter {
       }
     }
   }
+}
+
+function emptyOutput(): TrackerOutput {
+  return { items: [], working: [], workingCount: 0, agentCount: 0, cues: [] }
 }
 
 function describe(error: unknown): string {

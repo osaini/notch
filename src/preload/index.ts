@@ -30,6 +30,7 @@ const api: NotchApi = {
   setInteractive: (interactive) => ipcRenderer.send('notch:setInteractive', interactive),
   dragNotch: (input) => ipcRenderer.send('notch:drag', input),
   openItem: (paneKey) => ipcRenderer.invoke('notch:openItem', paneKey) as Promise<ActionResult>,
+  openOrca: () => ipcRenderer.invoke('notch:openOrca') as Promise<ActionResult>,
   answer: (paneKey, key, signature) =>
     ipcRenderer.invoke('notch:answer', paneKey, key, signature) as Promise<ActionResult>,
   advance: (paneKey, signature) =>

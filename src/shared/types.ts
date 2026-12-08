@@ -1,12 +1,36 @@
 /* ── status ─────────────────────────────────────────────────────────────── */
 
-/** red: an agent needs you. green: one finished. yellow: still working. */
-export type NotchColor = 'red' | 'green' | 'yellow' | 'grey'
+/**
+ * red: an agent needs you. violet: one stopped on an error. green: one
+ * finished. yellow: still working.
+ */
+export type NotchColor = 'red' | 'violet' | 'green' | 'yellow' | 'grey'
 
-/** Why a terminal is in the list. */
-export type AttentionKind = 'needs-you' | 'ready'
+/**
+ * Why a terminal is in the list.
+ *
+ * - `needs-you`: blocked on a question or an approval.
+ * - `failed`: its turn ended on an error — a refused model, a rate limit, a
+ *   dropped connection. Finished, but not in the way you were waiting for.
+ * - `ready`: its turn ended normally.
+ */
+export type AttentionKind = 'needs-you' | 'failed' | 'ready'
 
-export type SoundKind = AttentionKind
+/** `reminder` is a second ping for a `needs-you` that has gone unanswered. */
+export type SoundKind = AttentionKind | 'reminder'
+
+/** An agent that is mid-turn: nothing to do about it but know it is there. */
+export interface WorkingItem {
+  paneKey: string
+  workspace: string
+  repo: string
+  title: string
+  agent: string
+  /** When the turn started, epoch ms. */
+  since: number
+  /** What it is doing right now, in its own words. Empty when it does not say. */
+  activity: string
+}
 
 /** One selectable line of the menu an agent is showing in its terminal. */
 export interface PromptOption {
@@ -74,6 +98,7 @@ export interface OrcaSnapshot {
   /** Null until the first window sweep has come back. */
   orcaVisible: boolean | null
   items: AttentionItem[]
+  working: WorkingItem[]
   workingCount: number
   agentCount: number
   color: NotchColor
@@ -173,6 +198,13 @@ export interface AppSettings {
    * notch exists for when you cannot see Orca.
    */
   alwaysShow: boolean
+  /** Ping again when a question has sat unanswered for a few minutes. */
+  remind: boolean
+  /**
+   * Show the notch on whichever display the cursor is on, rather than always
+   * on the one in `position`. The edge and offset still come from `position`.
+   */
+  followCursor: boolean
 }
 
 /** Settings updates are shallow except for position, whose fields may be patched independently. */
@@ -203,6 +235,8 @@ export interface NotchApi {
   dragNotch(input: NotchDragInput): void
   /** Brings Orca forward on this terminal. */
   openItem(paneKey: string): Promise<ActionResult>
+  /** Brings Orca forward as it is, starting it if it is not running. */
+  openOrca(): Promise<ActionResult>
   /** Chooses a menu option by typing its number into the terminal. */
   answer(paneKey: string, key: string, signature: string): Promise<ActionResult>
   /** Moves a multi-part ask on to its next step. */

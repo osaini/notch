@@ -1,5 +1,5 @@
 import { Menu, Tray, nativeImage } from 'electron'
-import type { AppSettings, NotchColor } from '@shared/types'
+import type { AppSettings, AppSettingsPatch, NotchColor } from '@shared/types'
 import { STATUS_COLORS, renderTrayMark } from './trayRender'
 
 /** The Windows tray sits on dark chrome, so the mark carries its own backing. */
@@ -22,13 +22,13 @@ export function trayImage(color: NotchColor): Electron.NativeImage {
 }
 
 export interface TrayActions {
-  onToggleSound: (enabled: boolean) => void
-  onToggleAlwaysShow: (enabled: boolean) => void
-  onToggleLaunchAtLogin: (enabled: boolean) => void
-  /** Null when the plugin is already connected and there is nothing to offer. */
+  onChangeSettings: (patch: AppSettingsPatch) => void
+  onOpenOrca: () => void
   onConnectPlugin: () => void
   onQuit: () => void
 }
+
+type Toggle = 'sound' | 'remind' | 'followCursor' | 'alwaysShow' | 'launchAtLogin'
 
 /**
  * The notch is frameless, skips the taskbar, and is off screen whenever Orca is
@@ -46,6 +46,7 @@ export class NotchTray {
 
   create(): void {
     this.tray = new Tray(trayImage(this.color))
+    this.tray.on('click', () => this.actions.onOpenOrca())
     this.render()
   }
 
@@ -68,32 +69,29 @@ export class NotchTray {
     this.tray = null
   }
 
+  private toggle(label: string, key: Toggle, fallback: boolean): Electron.MenuItemConstructorOptions {
+    return {
+      label,
+      type: 'checkbox',
+      checked: this.settings?.[key] ?? fallback,
+      click: (item) => this.actions.onChangeSettings({ [key]: item.checked })
+    }
+  }
+
   private render(): void {
     if (!this.tray) return
     this.tray.setToolTip(`Notch for Orca — ${this.summary}`)
-    const settings = this.settings
     this.tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: this.summary, enabled: false },
+        { label: 'Open Orca', click: this.actions.onOpenOrca },
         { type: 'separator' },
-        {
-          label: 'Play sounds',
-          type: 'checkbox',
-          checked: settings?.sound ?? true,
-          click: (item) => this.actions.onToggleSound(item.checked)
-        },
-        {
-          label: 'Show even when Orca is visible',
-          type: 'checkbox',
-          checked: settings?.alwaysShow ?? false,
-          click: (item) => this.actions.onToggleAlwaysShow(item.checked)
-        },
-        {
-          label: 'Start with Windows',
-          type: 'checkbox',
-          checked: settings?.launchAtLogin ?? false,
-          click: (item) => this.actions.onToggleLaunchAtLogin(item.checked)
-        },
+        this.toggle('Play sounds', 'sound', true),
+        this.toggle('Remind me about unanswered questions', 'remind', true),
+        { type: 'separator' },
+        this.toggle('Follow the screen I am using', 'followCursor', true),
+        this.toggle('Show even when Orca is visible', 'alwaysShow', false),
+        this.toggle('Start with Windows', 'launchAtLogin', false),
         { type: 'separator' },
         this.bridge
           ? { label: 'Orca plugin connected', enabled: false }

@@ -14,18 +14,26 @@ When you can see Orca, the notch stays away.
 - **Appears only when you cannot see Orca.** With two monitors, Orca sitting in view on one while
   you type in a browser on the other counts as visible, and the notch stays hidden. It shows up when
   Orca is minimized, on another virtual desktop, or mostly covered by other windows.
-- **Two sounds.** Two rising notes mean an agent finished. A repeated note followed by a higher
-  one means an agent is asking you something.
+- **Follows you.** It appears on whichever screen your cursor is on, and moves across once the
+  cursor has settled on another one.
+- **Three sounds.** Two rising notes mean an agent finished. Two falling notes mean one stopped on
+  an error, such as a refused model or a rate limit. A repeated note followed by a higher one means
+  an agent is asking you something.
+- **Reminders.** A question still unanswered after three minutes pings again, more quietly, and
+  then every five minutes. It stops after five, and starts over once you have looked at Orca.
 - **One list.** Hover the pill and it drops down to show the terminals that need you: the Orca
-  workspace, the terminal's title, and the question or the agent's last reply.
+  workspace, the terminal's title, and the question, the error, or the agent's last reply. Below
+  them it lists the agents still working, with what each one says it is doing.
 - **Clickable answers.** When Claude Code or Codex asks a question or wants approval, the options
   appear as buttons, with the command or file being approved shown above them. Clicking one types
   that option's number into the terminal, exactly as you would in Orca. A new question opens the
   list by itself for a few seconds.
-- **Jump to the terminal.** Click a card to bring Orca to the front with that terminal showing.
+- **Jump to the terminal.** Click a card, or a working agent, to bring Orca to the front with that
+  terminal showing. With nothing waiting, clicking the pill brings Orca forward as it is, and
+  starts it if it is not running.
 
-The pill is red when something needs you, green when something finished, yellow while agents are
-working, and grey otherwise. Drag it to move it to another edge or another monitor.
+The pill is red when something needs you, violet when something failed, green when something
+finished, yellow while agents are working, and grey otherwise. Drag it to move it to another edge.
 
 ## Requirements
 
@@ -72,11 +80,14 @@ Right-click the tray icon:
 
 | Setting | What it does |
 | --- | --- |
-| Play sounds | Turns both pings on or off. Also in the footer of the list. |
+| Play sounds | Turns every ping on or off. Also in the footer of the list. |
+| Remind me about unanswered questions | Pings again for a question that has been left waiting. |
+| Follow the screen I am using | Shows the notch on the screen the cursor is on. Off, it stays on the screen you dragged it to. |
 | Show even when Orca is visible | Keeps the notch on screen all the time. |
 | Start with Windows | Launches Notch when you sign in. |
 
-Launching Notch again while it is running shows it for a few seconds, even if Orca is in view.
+Clicking the tray icon brings Orca to the front. Launching Notch again while it is running shows
+it for a few seconds, even if Orca is in view.
 
 ## How it works
 

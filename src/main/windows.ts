@@ -74,6 +74,8 @@ export const OVERLAY_HEIGHT = 660
 
 /** How often we check whether the cursor has left an interactive window. */
 const CURSOR_POLL_MS = 200
+/** How long the cursor must stay on another display before the notch follows it there. */
+const FOLLOW_DWELL_MS = 1_200
 /** Pill geometry inside the overlay; mirrors --pill-h and the wrap size in styles.css. */
 export const PILL_THICKNESS = 32
 export const PILL_LENGTH = 276
@@ -174,8 +176,16 @@ export class NotchWindow {
     position: { displayId: null, edge: 'top', offset: 0.5 },
     launchAtLogin: false,
     sound: true,
-    alwaysShow: false
+    alwaysShow: false,
+    remind: true,
+    followCursor: true
   }
+  /** With `followCursor` on: the display the notch is on right now. Never persisted. */
+  private followDisplayId: string | null = null
+  /** Set by NOTCH_DEBUG to explain why the notch is where it is. */
+  trace: ((message: string) => void) | null = null
+  /** A display the cursor has moved to, and when, until it has stayed long enough. */
+  private followCandidate: { id: string; since: number } | null = null
 
   create(): BrowserWindow {
     const win = new BrowserWindow({
@@ -293,6 +303,10 @@ export class NotchWindow {
 
   applySettings(settings: AppSettings, animate = true): void {
     this.settings = settings
+    if (!settings.followCursor) {
+      this.followDisplayId = null
+      this.followCandidate = null
+    }
     // A live drag owns the position; the settings write it produces at the end
     // of the gesture must not yank the window out from under the settle.
     if (this.drag) return
@@ -387,6 +401,9 @@ export class NotchWindow {
       )
       this.drag = null
       this.settings = { ...this.settings, position }
+      // Dropped here on purpose: stay until the cursor settles somewhere else.
+      this.followDisplayId = position.displayId
+      this.followCandidate = null
       this.settleTo(this.pillCentreFor(position), landingEdge, display)
       return position
     }
@@ -447,6 +464,14 @@ export class NotchWindow {
     this.shown = shown
     if (!this.win || this.win.isDestroyed()) return
     if (shown) {
+      // Appear where the user is looking, not where the notch last was.
+      if (this.settings.followCursor) {
+        this.followCandidate = null
+        this.followDisplayId = String(
+          screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id
+        )
+        this.trace?.(`appearing on display ${this.followDisplayId}, where the cursor is`)
+      }
       this.reposition(false)
       this.win.setAlwaysOnTop(true, 'screen-saver')
       this.win.showInactive()
@@ -488,6 +513,8 @@ export class NotchWindow {
       // or holding a peek open away from the cursor.
       if (!this.shown || this.drag || this.motion || Date.now() < this.peekUntil) return
       const point = screen.getCursorScreenPoint()
+      // Only while collapsed: an open list must not leap away mid-read.
+      if (this.settings.followCursor && !this.interactive) this.followCursorTo(point)
       const b = this.win.getBounds()
       if (!this.interactive) {
         const pill = this.collapsedPillBounds()
@@ -536,10 +563,38 @@ export class NotchWindow {
 
   private displayFor(position: NotchPosition): Electron.Display {
     const displays = screen.getAllDisplays()
+    const wanted =
+      this.settings.followCursor && this.followDisplayId
+        ? this.followDisplayId
+        : position.displayId
     return (
-      displays.find((display) => String(display.id) === position.displayId) ??
-      screen.getPrimaryDisplay()
+      displays.find((display) => String(display.id) === wanted) ?? screen.getPrimaryDisplay()
     )
+  }
+
+  /**
+   * Moves the notch to the display the cursor is on, once the cursor has
+   * settled there. The dwell is what keeps a cursor merely passing through
+   * another monitor from dragging the notch along behind it.
+   */
+  private followCursorTo(point: Electron.Point): void {
+    const id = String(screen.getDisplayNearestPoint(point).id)
+    if (id === String(this.displayFor(this.settings.position).id)) {
+      this.followCandidate = null
+      return
+    }
+    const now = Date.now()
+    if (this.followCandidate?.id !== id) {
+      this.followCandidate = { id, since: now }
+      return
+    }
+    if (now - this.followCandidate.since < FOLLOW_DWELL_MS) return
+    this.followCandidate = null
+    this.followDisplayId = id
+    this.trace?.(`following the cursor (${point.x}, ${point.y}) to display ${id}`)
+    // A jump, not a flight: a pill sliding across the gap between two monitors
+    // draws the eye to exactly the thing that is meant to stay out of the way.
+    this.reposition(false)
   }
 
   private axisOf(edge: ScreenEdge): Axis {

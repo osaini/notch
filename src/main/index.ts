@@ -65,10 +65,13 @@ function summarize(snapshot: OrcaSnapshot): string {
   if (snapshot.connection === 'cli-missing') return 'Orca is not installed'
   if (snapshot.connection === 'not-running') return 'Orca is not running'
   if (snapshot.connection === 'error') return 'Cannot reach Orca'
-  const needsYou = snapshot.items.filter((item) => item.kind === 'needs-you').length
-  const ready = snapshot.items.length - needsYou
+  const count = (kind: string): number => snapshot.items.filter((item) => item.kind === kind).length
+  const needsYou = count('needs-you')
+  const failed = count('failed')
+  const ready = count('ready')
   const parts: string[] = []
   if (needsYou) parts.push(`${needsYou} need${needsYou === 1 ? 's' : ''} you`)
+  if (failed) parts.push(`${failed} failed`)
   if (ready) parts.push(`${ready} ready`)
   if (snapshot.workingCount) parts.push(`${snapshot.workingCount} working`)
   return parts.length > 0 ? parts.join(' · ') : 'All quiet'
@@ -115,7 +118,8 @@ function setShown(shown: boolean): void {
 
 function playCue(kind: SoundKind): void {
   debug('cue', kind, notch.isShown() ? '' : '(notch off screen)')
-  // A question folds the panel open so its answers are one click away.
+  // A question folds the panel open so its answers are one click away. A
+  // reminder does not: it is the same question, and it opened once already.
   if (kind === 'needs-you' && notch.isShown()) notch.peek(QUESTION_PEEK_MS)
   if (!settingsStore?.get().sound) return
   cueSequence += 1
@@ -172,6 +176,7 @@ function registerIpc(): void {
 
   ipcMain.on('notch:setInteractive', (_event, interactive: unknown) => {
     notch.setInteractive(Boolean(interactive))
+    monitor.setPanelOpen(Boolean(interactive))
     // The panel just opened: make sure the buttons match the terminals.
     if (interactive) monitor.revalidateMenus()
   })
@@ -182,6 +187,7 @@ function registerIpc(): void {
   ipcMain.handle('notch:openItem', (_event, paneKey: unknown) =>
     isString(paneKey) ? monitor.openItem(paneKey) : BAD_REQUEST
   )
+  ipcMain.handle('notch:openOrca', () => monitor.openOrca())
   ipcMain.handle('notch:answer', (_event, paneKey: unknown, key: unknown, signature: unknown) =>
     isString(paneKey) && isString(key, 2) && /^\d{1,2}$/.test(key) && isString(signature, 8_192)
       ? monitor.answer(paneKey, key, signature)
@@ -243,6 +249,7 @@ app.whenReady().then(async () => {
   const settings = await settingsStore.load()
   settingsStore.on('update', (next: AppSettings) => {
     notch.applySettings(next, true)
+    monitor.setRemind(next.remind)
     applyLoginSetting(next)
     tray?.setSettings(next)
     notch.send('notch:settings', next)
@@ -251,6 +258,7 @@ app.whenReady().then(async () => {
   if (settingsStore.canApplyStartupSideEffects()) applyLoginSetting(settings)
 
   registerIpc()
+  notch.trace = (message) => debug(message)
   notch.create()
   notch.browserWindow?.on('close', (event) => {
     if (quitting) return
@@ -259,10 +267,11 @@ app.whenReady().then(async () => {
   notch.applySettings(settings, false)
   notch.loadRenderer(process.env.ELECTRON_RENDERER_URL)
 
+  monitor.setRemind(settings.remind)
+
   tray = new NotchTray({
-    onToggleSound: (sound) => updateSettings({ sound }),
-    onToggleAlwaysShow: (alwaysShow) => updateSettings({ alwaysShow }),
-    onToggleLaunchAtLogin: (launchAtLogin) => updateSettings({ launchAtLogin }),
+    onChangeSettings: updateSettings,
+    onOpenOrca: () => void monitor.openOrca(),
     onConnectPlugin: () => void runConnectPlugin(),
     onQuit: () => {
       quitting = true

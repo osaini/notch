@@ -10,6 +10,7 @@ export const STATUS_COLORS: Record<NotchColor, string> = {
   green: '#6FB585',
   yellow: '#D9A93F',
   red: '#E2705A',
+  violet: '#A98BEB',
   grey: '#736D60'
 }
 

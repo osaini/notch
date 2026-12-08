@@ -1,4 +1,4 @@
-import type { AttentionItem, AttentionKind, SoundKind } from '@shared/types'
+import type { AttentionItem, AttentionKind, SoundKind, WorkingItem } from '@shared/types'
 
 /**
  * Turns Orca's view of its agents into the short list the notch shows, and
@@ -21,6 +21,8 @@ export interface RawAgent {
   toolName?: string | null
   toolInput?: string | null
   interrupted?: boolean
+  /** Orca's verdict on the lead agent's turn. `outcome` is only set once it ends. */
+  mainAgent?: { outcome?: string } | null
   stateStartedAt?: number
   hasLivePty?: boolean
   /** What the agent program itself last reported, independent of Orca's hooks. */
@@ -42,6 +44,9 @@ export interface RawWorktree {
 }
 
 export type Phase = 'needs-you' | 'working' | 'done'
+
+/** Program states in which the agent is not mid-turn and not asking for anything. */
+const AT_REST = new Set(['idle', 'done', 'error'])
 
 /**
  * What an agent is actually doing.
@@ -68,7 +73,7 @@ export function phaseOf(agent: RawAgent): Phase {
 
   if (programIsNewer) {
     if (program?.state === 'blocked') return 'needs-you'
-    if (hookBlocked && (program?.state === 'idle' || program?.state === 'done')) return 'done'
+    if (hookBlocked && AT_REST.has(program?.state ?? '')) return 'done'
   }
   if (hookBlocked) return 'needs-you'
   return agent.state === 'working' ? 'working' : 'done'
@@ -124,9 +129,24 @@ export function tidyTitle(title: string | null | undefined, agent: string): stri
   return value.trim()
 }
 
+/**
+ * Whether a finished turn ended on an error rather than an answer.
+ *
+ * Orca says so twice over, and either is enough: its own verdict on the turn,
+ * and the agent reporting `error` about itself (which also carries the message).
+ * An interrupted turn is neither — Orca files that as a cancellation.
+ */
+export function failedOf(agent: RawAgent): boolean {
+  return agent.mainAgent?.outcome === 'failure' || agent.programStatus?.state === 'error'
+}
+
 function detailFor(agent: RawAgent, kind: AttentionKind): string {
   if (kind === 'ready') return firstLine(agent.lastAssistantMessage)
   const message = agent.programStatus?.message ?? ''
+  if (kind === 'failed') {
+    const error = agent.programStatus?.state === 'error' ? plainLine(message, 220) : ''
+    return error || firstLine(agent.lastAssistantMessage) || 'The turn ended with an error.'
+  }
   // "answer: Which color? (Red · Green)" — the options are shown as buttons.
   const question = /^answer:\s*(.*?)(?:\s*\([^()]*\))?$/.exec(message)
   if (question?.[1]) return question[1]
@@ -141,6 +161,27 @@ function detailFor(agent: RawAgent, kind: AttentionKind): string {
   }
   return 'Waiting for your answer'
 }
+
+/** What a working agent says it is doing: its own status line, else its current tool. */
+function activityFor(agent: RawAgent): string {
+  const program = agent.programStatus
+  if (program?.state === 'working' && program.message) return plainLine(program.message, 140)
+  if (!agent.toolName) return ''
+  const input = plainLine(agent.toolInput, 110)
+  return input ? `${agent.toolName}: ${input}` : agent.toolName
+}
+
+/** How long a question waits before the first reminder. */
+export const REMIND_AFTER_MS = 3 * 60_000
+/** How long between reminders after that. */
+export const REMIND_EVERY_MS = 5 * 60_000
+/**
+ * Reminders stop after this many. Past half an hour nobody is at the desk, and
+ * a ping every five minutes into an empty room helps no one.
+ */
+export const MAX_REMINDERS = 5
+
+const ORDER: Record<AttentionKind, number> = { 'needs-you': 0, failed: 1, ready: 2 }
 
 interface Tracked {
   phase: Phase
@@ -158,10 +199,15 @@ export interface TrackerInput {
    * the user was looking at Orca is not news.
    */
   quiet: boolean
+  /** Whether unanswered questions are pinged again. Defaults to on. */
+  remind?: boolean
+  /** Injected by tests; the clock otherwise. */
+  now?: number
 }
 
 export interface TrackerOutput {
   items: Omit<AttentionItem, 'menu' | 'menuState'>[]
+  working: WorkingItem[]
   workingCount: number
   agentCount: number
   cues: SoundKind[]
@@ -170,13 +216,19 @@ export interface TrackerOutput {
 export class AttentionTracker {
   private readonly tracked = new Map<string, Tracked>()
   /** Finished terminals the user has not yet looked at, by pane. */
-  private readonly ready = new Map<string, { since: number; sawUnread: boolean }>()
+  private readonly ready = new Map<
+    string,
+    { since: number; sawUnread: boolean; kind: 'ready' | 'failed' }
+  >()
+  /** For each waiting pane: when it last pinged, and how many of those were reminders. */
+  private readonly asked = new Map<string, { pingedAt: number; reminders: number }>()
 
   update(input: TrackerInput): TrackerOutput {
+    const now = input.now ?? Date.now()
     const live = new Set<string>()
     const items: TrackerOutput['items'] = []
+    const working: WorkingItem[] = []
     const cues = new Set<SoundKind>()
-    let workingCount = 0
     let agentCount = 0
 
     for (const worktree of input.worktrees) {
@@ -191,7 +243,6 @@ export class AttentionTracker {
         const startedAt = agent.stateStartedAt ?? 0
         const previous = this.tracked.get(agent.paneKey)
         this.tracked.set(agent.paneKey, { phase, startedAt })
-        if (phase === 'working') workingCount += 1
 
         // The workspace on screen while Orca is in view has been seen. A quiet
         // read covers a stretch when Orca was in view, so the same holds for it.
@@ -199,33 +250,66 @@ export class AttentionTracker {
           worktree.isActive === true && (input.orcaVisible || (input.quiet && previous !== undefined))
         const announce = !input.quiet && !seenInOrca
 
+        if (phase !== 'needs-you') this.asked.delete(agent.paneKey)
+
         if (phase === 'needs-you') {
           this.ready.delete(agent.paneKey)
-          if (announce && previous?.phase !== 'needs-you') cues.add('needs-you')
+          const ask = this.asked.get(agent.paneKey)
+          // A new start time under an unbroken wait is a second prompt that
+          // arrived between two reads: answered one, straight into the next.
+          const fresh =
+            !ask || previous?.phase !== 'needs-you' || startedAt > previous.startedAt
+          if (fresh) {
+            this.asked.set(agent.paneKey, { pingedAt: now, reminders: 0 })
+            if (announce) cues.add('needs-you')
+          } else if (input.quiet || seenInOrca || input.orcaVisible) {
+            // Orca was just in view: whatever is waiting was seen there. The
+            // reminder clock starts over from the moment it went out of view.
+            ask.pingedAt = now
+            ask.reminders = 0
+          } else if (
+            input.remind !== false &&
+            ask.reminders < MAX_REMINDERS &&
+            now - ask.pingedAt >= (ask.reminders === 0 ? REMIND_AFTER_MS : REMIND_EVERY_MS)
+          ) {
+            ask.pingedAt = now
+            ask.reminders += 1
+            cues.add('reminder')
+          }
           items.push(this.item(agent, worktree, 'needs-you', startedAt))
           continue
         }
 
-        if (phase === 'done') {
-          // A turn that ran start to finish between two reads never shows up as
-          // `working`; its newer start time is the only trace it leaves.
-          const finishedNow =
-            previous !== undefined &&
-            (previous.phase !== 'done' || startedAt > previous.startedAt)
-          if (finishedNow && !agent.interrupted && !seenInOrca) {
-            this.ready.set(agent.paneKey, { since: startedAt || Date.now(), sawUnread: false })
-            if (announce) cues.add('ready')
-          } else if (
-            previous === undefined &&
-            worktree.unread === true &&
-            !agent.interrupted &&
-            !seenInOrca
-          ) {
-            // First sight of something Orca itself still marks unread.
-            this.ready.set(agent.paneKey, { since: startedAt || Date.now(), sawUnread: true })
-          }
-        } else {
+        if (phase === 'working') {
           this.ready.delete(agent.paneKey)
+          working.push({
+            paneKey: agent.paneKey,
+            workspace: worktree.displayName || worktree.repo || 'Workspace',
+            repo: worktree.repo ?? '',
+            title: titleFor(agent),
+            agent: agent.agentType ?? 'agent',
+            since: startedAt || now,
+            activity: activityFor(agent)
+          })
+          continue
+        }
+
+        const kind = failedOf(agent) ? 'failed' : 'ready'
+        // A turn that ran start to finish between two reads never shows up as
+        // `working`; its newer start time is the only trace it leaves.
+        const finishedNow =
+          previous !== undefined && (previous.phase !== 'done' || startedAt > previous.startedAt)
+        if (finishedNow && !agent.interrupted && !seenInOrca) {
+          this.ready.set(agent.paneKey, { since: startedAt || now, sawUnread: false, kind })
+          if (announce) cues.add(kind)
+        } else if (
+          previous === undefined &&
+          worktree.unread === true &&
+          !agent.interrupted &&
+          !seenInOrca
+        ) {
+          // First sight of something Orca itself still marks unread.
+          this.ready.set(agent.paneKey, { since: startedAt || now, sawUnread: true, kind })
         }
 
         const entry = this.ready.get(agent.paneKey)
@@ -237,21 +321,25 @@ export class AttentionTracker {
           this.ready.delete(agent.paneKey)
           continue
         }
-        items.push(this.item(agent, worktree, 'ready', entry.since))
+        items.push(this.item(agent, worktree, entry.kind, entry.since))
       }
     }
 
-    for (const paneKey of [...this.tracked.keys()]) {
-      if (!live.has(paneKey)) this.tracked.delete(paneKey)
-    }
-    for (const paneKey of [...this.ready.keys()]) {
-      if (!live.has(paneKey)) this.ready.delete(paneKey)
+    for (const map of [this.tracked, this.ready, this.asked]) {
+      for (const paneKey of [...map.keys()]) {
+        if (!live.has(paneKey)) map.delete(paneKey)
+      }
     }
 
+    // One sound for one fact: a new question already says "needs you".
+    if (cues.has('needs-you')) cues.delete('reminder')
+
     items.sort((a, b) =>
-      a.kind === b.kind ? b.since - a.since : a.kind === 'needs-you' ? -1 : 1
+      a.kind === b.kind ? b.since - a.since : ORDER[a.kind] - ORDER[b.kind]
     )
-    return { items, workingCount, agentCount, cues: [...cues] }
+    // Longest-running first: the one most likely to be about to finish, or stuck.
+    working.sort((a, b) => a.since - b.since)
+    return { items, working, workingCount: working.length, agentCount, cues: [...cues] }
   }
 
   /** The user dealt with a finished terminal from the notch. */
@@ -270,11 +358,15 @@ export class AttentionTracker {
       kind,
       workspace: worktree.displayName || worktree.repo || 'Workspace',
       repo: worktree.repo ?? '',
-      // The monitor swaps in the terminal tab's title once it has listed them.
-      title: readableName(agent.conversationName) || firstLine(agent.prompt, 60),
+      title: titleFor(agent),
       agent: agent.agentType ?? 'agent',
       since: since || Date.now(),
       detail: detailFor(agent, kind)
     }
   }
+}
+
+/** The monitor swaps in the terminal tab's title once it has listed them. */
+function titleFor(agent: RawAgent): string {
+  return readableName(agent.conversationName) || firstLine(agent.prompt, 60)
 }
