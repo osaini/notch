@@ -1,52 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type {
+  ActionResult,
   AppSettings,
-  HookInstallStatus,
+  AttentionItem,
   NotchDragState,
-  PendingInteraction,
-  SessionsSnapshot,
-  UsageSnapshot
+  OrcaSnapshot,
+  PromptOption
 } from '@shared/types'
-import { MAX_DISPATCH_ATTACHMENTS } from '@shared/types'
-import { Sessions, InteractionTakeover } from './tabs/Sessions'
-import { Usage } from './tabs/Usage'
-import { Dispatch } from './tabs/Dispatch'
-import { Tray } from './tabs/Tray'
-import { Settings } from './tabs/Settings'
-import { emptyUsage } from './emptyUsage'
-import { relativeTime } from './format'
-import {
-  flashColor,
-  StatusFlashTracker,
-  type FlashColor
-} from './statusFlash'
-import { priorityPillLabel } from './pillStatus'
-import { usePasteImages } from './pasteImages'
+import { playSound } from './sound'
 
-type TabId = 'sessions' | 'usage' | 'dispatch' | 'tray' | 'settings'
-
-const TABS: { id: TabId; label: string }[] = [
-  { id: 'sessions', label: 'Sessions' },
-  { id: 'usage', label: 'Usage' },
-  { id: 'dispatch', label: 'Dispatch' },
-  { id: 'tray', label: 'Tray' },
-  { id: 'settings', label: 'Settings' }
-]
-
-const EMPTY_SESSIONS: SessionsSnapshot = {
-  sessions: [],
+const EMPTY_SNAPSHOT: OrcaSnapshot = {
+  connection: 'connected',
+  orcaVisible: null,
+  items: [],
+  workingCount: 0,
+  agentCount: 0,
   color: 'grey',
-  counts: { total: 0, idle: 0, busy: 0, needsInput: 0, reviewing: 0, unknown: 0 },
-  prunedCount: 0,
-  parkedCount: 0,
-  scannedAt: 0
+  bridge: false,
+  updatedAt: 0
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
   position: { displayId: null, edge: 'top', offset: 0.5 },
   launchAtLogin: false,
-  theme: 'dark',
-  mobileBridge: false
+  sound: true,
+  alwaysShow: false
 }
 
 /** Pointer travel before a press on the pill becomes a drag instead of a click. */
@@ -55,13 +33,10 @@ const DRAG_THRESHOLD_PX = 3
 const PANEL_TRANSITION_MS = 240
 /** Absorb one-frame boundary noise as the clipped hit region changes shape. */
 const HOVER_LEAVE_GRACE_MS = 48
-
-/**
- * How long the pill's contents stay hidden while it turns onto a perpendicular
- * edge. With the 90ms fade back in, they finish arriving just after the 220ms
- * CSS reshape in styles.css has landed.
- */
+/** How long the pill's contents stay hidden while it turns onto a perpendicular edge. */
 const TURN_FADE_MS = 180
+/** Must match --max-panel in styles.css. */
+const MAX_PANEL_HEIGHT = 520
 
 /** Live gesture bookkeeping. Refs only: none of this should re-render the tree. */
 interface PillGesture {
@@ -74,159 +49,264 @@ interface PillGesture {
   frame: number | null
 }
 
+function pillLabel(snapshot: OrcaSnapshot): string {
+  if (snapshot.connection === 'cli-missing') return 'Orca not found'
+  if (snapshot.connection === 'not-running') return 'Orca is closed'
+  if (snapshot.connection === 'error') return 'Cannot reach Orca'
+  const needsYou = snapshot.items.filter((item) => item.kind === 'needs-you').length
+  if (needsYou > 0) return needsYou === 1 ? 'Needs you' : `${needsYou} need you`
+  const ready = snapshot.items.length
+  if (ready > 0) return ready === 1 ? 'Ready' : `${ready} ready`
+  if (snapshot.workingCount > 0) return 'Working'
+  return 'All quiet'
+}
+
+function age(since: number, now: number): string {
+  const seconds = Math.max(0, Math.round((now - since) / 1000))
+  if (seconds < 45) return 'now'
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.round(minutes / 60)
+  return hours < 24 ? `${hours}h` : `${Math.round(hours / 24)}d`
+}
+
+function Card({
+  item,
+  now,
+  onOpened
+}: {
+  item: AttentionItem
+  now: number
+  onOpened: () => void
+}): React.JSX.Element {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  // A new menu means the old complaint is about something that is gone.
+  const signature = item.menu?.signature
+  useEffect(() => setNotice(null), [signature])
+
+  const run = useCallback(
+    async (id: string, action: () => Promise<ActionResult>, onOk?: () => void) => {
+      if (busy) return
+      setBusy(id)
+      setNotice(null)
+      try {
+        const result = await action()
+        if (result.ok) onOk?.()
+        else setNotice(result.message)
+      } catch {
+        setNotice('Notch could not reach Orca.')
+      } finally {
+        setBusy(null)
+      }
+    },
+    [busy]
+  )
+
+  const open = (): void => void run('open', () => window.notch.openItem(item.paneKey), onOpened)
+
+  const choose = (option: PromptOption): void => {
+    if (!item.menu) return
+    // Its answer has to be typed, and only the terminal has somewhere to type.
+    if (option.needsTyping) return open()
+    void run(`option-${option.key}`, () =>
+      window.notch.answer(item.paneKey, option.key, item.menu!.signature)
+    )
+  }
+
+  const menu = item.menu
+  return (
+    <article className={`card ${item.kind}`}>
+      <button type="button" className="card-head" onClick={open} title="Open in Orca">
+        <span className="dot" />
+        <span className="card-where">
+          <strong>{item.workspace}</strong>
+          {item.repo && item.repo !== item.workspace && <span>{item.repo}</span>}
+        </span>
+        <span className="card-age">{age(item.since, now)}</span>
+        {item.title && <span className="card-title">{item.title}</span>}
+        {(menu?.question || item.detail) && (
+          <span className="card-detail">{menu?.question || item.detail}</span>
+        )}
+      </button>
+
+      {item.kind === 'needs-you' && menu && (
+        <div className="options">
+          {menu.context.length > 0 && <p className="options-context">{menu.context.join('  ·  ')}</p>}
+          {menu.options.map((option) => (
+            <button
+              key={option.key}
+              type="button"
+              className={[
+                'option',
+                option.checked ? 'checked' : '',
+                option.needsTyping ? 'typing' : ''
+              ].filter(Boolean).join(' ')}
+              disabled={busy !== null}
+              aria-busy={busy === `option-${option.key}`}
+              onClick={() => choose(option)}
+            >
+              <kbd>{menu.multi ? (option.checked ? '✓' : '') : option.key}</kbd>
+              <span className="option-text">
+                <span className="option-label">{option.label}</span>
+                {option.description && <small>{option.description}</small>}
+              </span>
+              {option.needsTyping && <span className="option-hint">in Orca ↗</span>}
+            </button>
+          ))}
+          {menu.canAdvance && (
+            <button
+              type="button"
+              className="option advance"
+              disabled={busy !== null}
+              onClick={() =>
+                void run('advance', () => window.notch.advance(item.paneKey, menu.signature))
+              }
+            >
+              <kbd>→</kbd>
+              <span className="option-text"><span className="option-label">Next</span></span>
+            </button>
+          )}
+        </div>
+      )}
+      {item.kind === 'needs-you' && item.menuState === 'loading' && (
+        <p className="card-note">Reading the prompt…</p>
+      )}
+
+      {notice && <p className="card-note warn" role="status">{notice}</p>}
+
+      <footer className="card-actions">
+        <button type="button" className="link" disabled={busy !== null} onClick={open}>
+          Open in Orca ↗
+        </button>
+        {item.kind === 'ready' && (
+          <button
+            type="button"
+            className="link dim"
+            onClick={() => window.notch.dismissItem(item.paneKey)}
+          >
+            Dismiss
+          </button>
+        )}
+      </footer>
+    </article>
+  )
+}
+
 export function App(): React.JSX.Element {
-  const [snapshot, setSnapshot] = useState<SessionsSnapshot>(EMPTY_SESSIONS)
-  const [usage, setUsage] = useState<UsageSnapshot>(emptyUsage)
-  const [hooks, setHooks] = useState<HookInstallStatus | null>(null)
-  const [interactions, setInteractions] = useState<PendingInteraction[]>([])
+  const [snapshot, setSnapshot] = useState<OrcaSnapshot>(EMPTY_SNAPSHOT)
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS)
   const [expanded, setExpanded] = useState(false)
-  const [tab, setTab] = useState<TabId>('sessions')
-  const [attachments, setAttachments] = useState<string[]>([])
-  const [dismissedInteractions, setDismissedInteractions] = useState<string[]>([])
-  const [confirmation, setConfirmation] = useState<string | null>(null)
-  const [sessionsReady, setSessionsReady] = useState(false)
-  const [interactionsReady, setInteractionsReady] = useState(false)
-  const [statusFlash, setStatusFlash] = useState<{
-    id: number
-    color: FlashColor
-  } | null>(null)
-
   const [drag, setDrag] = useState<NotchDragState | null>(null)
   const [turn, setTurn] = useState(0)
   const [turning, setTurning] = useState(false)
+  const [flash, setFlash] = useState<{ id: number; color: 'red' | 'green' } | null>(null)
+  const [panelHeight, setPanelHeight] = useState(120)
+  const [now, setNow] = useState(() => Date.now())
 
-  // Pinned rather than always interactions[0]. The list is sorted by expiry, so
-  // extending the card's deadline for the next question — or a fresher prompt
-  // arriving — would otherwise swap the card out from under a half-typed answer.
-  const [activeId, setActiveId] = useState<string | null>(null)
-  useEffect(() => {
-    setActiveId((current) =>
-      current &&
-      interactions.some((candidate) => candidate.id === current) &&
-      !dismissedInteractions.includes(current)
-        ? current
-        : interactions.find((candidate) => !dismissedInteractions.includes(candidate.id))
-            ?.id ?? null
-    )
-  }, [dismissedInteractions, interactions])
-
-  const activeInteraction =
-    interactions.find(
-      (candidate) =>
-        candidate.id === activeId && !dismissedInteractions.includes(candidate.id)
-    ) ?? interactions.find((candidate) => !dismissedInteractions.includes(candidate.id))
-  const takeover = Boolean(activeInteraction)
   const dragging = drag?.active ?? false
-  // The panel rides along collapsed: dragging a 476px sheet around feels heavy,
-  // and the pill is the only part the gesture is about.
-  const open = !dragging && (expanded || takeover || Boolean(confirmation))
+  // The panel rides along collapsed: the pill is the only part a drag is about.
+  const open = !dragging && expanded
   // While dragging the notch must keep receiving pointer events even though it
   // is collapsed, or the native window would go click-through mid-gesture.
   const interactive = open || dragging
   const edge = drag?.edge ?? settings.position.edge
   const upright = edge === 'left' || edge === 'right'
+
   const interactiveRef = useRef(false)
   const uprightRef = useRef(upright)
   const draggingRef = useRef(dragging)
+  const openRef = useRef(open)
   const hoverLeaveTimerRef = useRef<number | null>(null)
   const interactiveReleaseTimerRef = useRef<number | null>(null)
   const turnSequenceRef = useRef(0)
   const gestureRef = useRef<PillGesture | null>(null)
-  const statusFlashTrackerRef = useRef(new StatusFlashTracker())
-  const statusFlashSequenceRef = useRef(0)
+  const panelInnerRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     let live = true
-    let sessionsPushed = false
-    let usagePushed = false
-    let interactionsPushed = false
+    let snapshotPushed = false
     let settingsPushed = false
     let dragPushed = false
-    const acceptSessions = (next: SessionsSnapshot): void => {
+    const unsubSnapshot = window.notch.onSnapshot((next) => {
+      snapshotPushed = true
       setSnapshot(next)
-      setSessionsReady(true)
-    }
-    const acceptInteractions = (next: PendingInteraction[]): void => {
-      setInteractions(next)
-      setInteractionsReady(true)
-    }
-    const unsubSessions = window.notch.onSessions((next) => {
-      sessionsPushed = true
-      acceptSessions(next)
-    })
-    const unsubUsage = window.notch.onUsage((next) => {
-      usagePushed = true
-      setUsage(next)
-    })
-    const unsubInteractions = window.notch.onInteractions((next) => {
-      interactionsPushed = true
-      acceptInteractions(next)
     })
     const unsubSettings = window.notch.onSettings((next) => {
       settingsPushed = true
       setSettings(next)
     })
     // Kept after the gesture ends too: the main process is the authority on
-    // which edge the window is actually parked against, and its final message
-    // carries a zeroed offset, so this stays correct at rest.
+    // which edge the window is parked against, and the resting state carries
+    // the offset that places the pill.
     const unsubDrag = window.notch.onDragState((next) => {
       dragPushed = true
       setDrag(next)
     })
-    const unsubExpand = window.notch.onForceExpand(() => setExpanded(true))
-    const unsubCollapse = window.notch.onForceCollapse(() => {
-      setExpanded(false)
+    const unsubSound = window.notch.onSound((cue) => {
+      playSound(cue.kind)
+      // The sound says something happened; the flash says where to look.
+      if (!openRef.current) {
+        setFlash({ id: cue.id, color: cue.kind === 'needs-you' ? 'red' : 'green' })
+      }
     })
+    const unsubExpand = window.notch.onForceExpand(() => setExpanded(true))
+    const unsubCollapse = window.notch.onForceCollapse(() => setExpanded(false))
     void window.notch.getDragState().then((next) => {
       if (live && !dragPushed) setDrag(next)
-    }).catch((error: unknown) => console.error('[renderer] drag initialization failed:', error))
-    void window.notch.getSessions().then((next) => {
-      if (live && !sessionsPushed) acceptSessions(next)
-    }).catch((error: unknown) => console.error('[renderer] session initialization failed:', error))
-    void window.notch.getUsage().then((next) => {
-      if (live && !usagePushed) setUsage(next)
-    }).catch((error: unknown) => console.error('[renderer] usage initialization failed:', error))
-    void window.notch.getInteractions().then((next) => {
-      if (live && !interactionsPushed) acceptInteractions(next)
-    }).catch((error: unknown) => console.error('[renderer] interaction initialization failed:', error))
+    }).catch((error: unknown) => console.error('[renderer] drag state failed:', error))
+    void window.notch.getSnapshot().then((next) => {
+      if (live && !snapshotPushed) setSnapshot(next)
+    }).catch((error: unknown) => console.error('[renderer] snapshot failed:', error))
     void window.notch.getSettings().then((next) => {
-      if (live && !settingsPushed) setSettings(next)
-    }).catch((error: unknown) => console.error('[renderer] settings initialization failed:', error))
-    void window.notch.getHookStatus().then((next) => {
-      if (live) setHooks(next)
-    }).catch((error: unknown) => console.error('[renderer] hook initialization failed:', error))
+      if (live && !settingsPushed && next) setSettings(next)
+    }).catch((error: unknown) => console.error('[renderer] settings failed:', error))
     return () => {
       live = false
-      unsubSessions(); unsubUsage(); unsubInteractions(); unsubSettings(); unsubDrag(); unsubExpand(); unsubCollapse()
+      unsubSnapshot(); unsubSettings(); unsubDrag(); unsubSound(); unsubExpand(); unsubCollapse()
     }
   }, [])
 
   useEffect(() => {
-    if (!sessionsReady || !interactionsReady) return
-    const next = statusFlashTrackerRef.current.update(snapshot.sessions, interactions)
-    if (!next || open) return
-    statusFlashSequenceRef.current += 1
-    setStatusFlash({
-      id: statusFlashSequenceRef.current,
-      color: flashColor(next)
-    })
-  }, [interactions, interactionsReady, open, sessionsReady, snapshot.sessions])
-
-  useEffect(() => {
-    if (!statusFlash) return
-    const timer = window.setTimeout(() => setStatusFlash(null), 1320)
-    return () => window.clearTimeout(timer)
-  }, [statusFlash])
+    openRef.current = open
+  }, [open])
 
   useEffect(() => {
     draggingRef.current = dragging
   }, [dragging])
 
+  useEffect(() => {
+    if (!flash) return
+    const timer = window.setTimeout(() => setFlash(null), 1320)
+    return () => window.clearTimeout(timer)
+  }, [flash])
+
+  // Ages are coarse ("now", "3m"), so a slow tick is all they need.
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 20_000)
+    return () => window.clearInterval(timer)
+  }, [])
+  useEffect(() => setNow(Date.now()), [open, snapshot])
+
+  // The panel is as tall as what is in it. It is measured rather than computed
+  // because a card's height depends on how its text happens to wrap.
+  useLayoutEffect(() => {
+    const element = panelInnerRef.current
+    if (!element) return
+    const measure = (): void => {
+      // One more than the content: the panel's top border is inside its height.
+      setPanelHeight(Math.min(MAX_PANEL_HEIGHT, Math.ceil(element.getBoundingClientRect().height) + 1))
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
   // Turning onto a perpendicular edge squeezes the bar from 276x32 to 32x276
   // while its flex direction flips in one frame, so its contents ride the turn
-  // faded out rather than being visibly mangled. The detach fade does not cover
-  // this: a pill that turns while still attached to an edge has detach near 0.
+  // faded out rather than being visibly mangled.
   useEffect(() => {
     if (uprightRef.current === upright) return
     uprightRef.current = upright
@@ -236,42 +316,12 @@ export function App(): React.JSX.Element {
     setTurn(turnSequenceRef.current)
   }, [upright])
 
-  // Keyed on the turn rather than on `turning`, so a state change arriving
-  // mid-turn cannot cancel the timer and strand the class on, and a second turn
-  // inside the first simply re-arms it.
   useEffect(() => {
     if (!turn) return
     setTurning(true)
     const timer = window.setTimeout(() => setTurning(false), TURN_FADE_MS)
     return () => window.clearTimeout(timer)
   }, [turn])
-
-  useEffect(() => {
-    setDismissedInteractions((current) => {
-      const liveIds = new Set(interactions.map((interaction) => interaction.id))
-      const next = current.filter((id) => liveIds.has(id))
-      return next.length === current.length ? current : next
-    })
-  }, [interactions])
-
-  const dismissInteraction = useCallback((id: string): void => {
-    setDismissedInteractions((current) =>
-      current.includes(id) ? current : [...current, id]
-    )
-  }, [])
-
-  useEffect(() => {
-    if (!confirmation) return
-    const timer = window.setTimeout(() => setConfirmation(null), 850)
-    return () => window.clearTimeout(timer)
-  }, [confirmation])
-
-  useEffect(() => {
-    const resolved = settings.theme === 'system'
-      ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-      : settings.theme
-    document.documentElement.dataset.theme = resolved
-  }, [settings])
 
   useEffect(() => {
     if (interactiveReleaseTimerRef.current !== null) {
@@ -290,8 +340,7 @@ export function App(): React.JSX.Element {
     if (!interactiveRef.current) return
     // Changing a transparent BrowserWindow between interactive and
     // click-through makes DWM rebuild its hit-test surface. Keep it interactive
-    // until the closing compositor transition is over so that native switch
-    // cannot steal a frame from the animation.
+    // until the closing transition is over so that switch cannot steal a frame.
     const delay = window.matchMedia('(prefers-reduced-motion: reduce)').matches
       ? 0
       : PANEL_TRANSITION_MS
@@ -310,9 +359,7 @@ export function App(): React.JSX.Element {
   }, [interactive])
 
   useEffect(() => () => {
-    if (hoverLeaveTimerRef.current !== null) {
-      window.clearTimeout(hoverLeaveTimerRef.current)
-    }
+    if (hoverLeaveTimerRef.current !== null) window.clearTimeout(hoverLeaveTimerRef.current)
     if (interactiveReleaseTimerRef.current !== null) {
       window.clearTimeout(interactiveReleaseTimerRef.current)
     }
@@ -320,45 +367,11 @@ export function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        if (takeover && activeInteraction) {
-          dismissInteraction(activeInteraction.id)
-          return
-        }
-        setExpanded(false)
-      }
+      if (event.key === 'Escape') setExpanded(false)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activeInteraction, dismissInteraction, takeover])
-
-  const label = useMemo(() => {
-    return priorityPillLabel(snapshot.counts, interactions.length)
-  }, [interactions.length, snapshot])
-
-  const displayColor = interactions.length > 0 ? 'red' : snapshot.color
-
-  const agentCounts = useMemo(() => ({
-    claude: snapshot.sessions.filter((session) => session.agent !== 'codex').length,
-    codex: snapshot.sessions.filter((session) => session.agent === 'codex').length
-  }), [snapshot.sessions])
-
-  const toggleHooks = useCallback(async () => {
-    const next = hooks?.installed
-      ? await window.notch.uninstallHooks()
-      : await window.notch.installHooks()
-    setHooks(next)
-  }, [hooks])
-
-  const addAttachments = useCallback((paths: string[]) => {
-    setAttachments((previous) =>
-      [...new Set([...previous, ...paths])].slice(0, MAX_DISPATCH_ATTACHMENTS)
-    )
   }, [])
-
-  // Panel-wide, not Tray-pane-only: a screenshot is usually pasted mid-sentence
-  // while writing the prompt it belongs to. The Tray tab's badge is the receipt.
-  usePasteImages(addAttachments)
 
   const onNotchMouseEnter = useCallback((): void => {
     if (hoverLeaveTimerRef.current !== null) {
@@ -368,21 +381,8 @@ export function App(): React.JSX.Element {
     setExpanded(true)
   }, [])
 
-  const onNotchMouseLeave = useCallback((event: React.MouseEvent<HTMLDivElement>): void => {
+  const onNotchMouseLeave = useCallback((): void => {
     if (gestureRef.current || hoverLeaveTimerRef.current !== null) return
-    if (edge === 'top' && drag?.cutout) {
-      const stillOverWing = Array.from(
-        event.currentTarget.querySelectorAll<HTMLElement>('.pill-wing')
-      ).some((wing) => {
-        const rect = wing.getBoundingClientRect()
-        return event.clientX >= rect.left && event.clientX < rect.right &&
-          event.clientY >= rect.top && event.clientY < rect.bottom
-      })
-      // The expanding clip-path changes the hit-test outline around the cursor
-      // even though the hardware rail itself never moves. Do not treat that
-      // compositor boundary event as a genuine hover-out from either wing.
-      if (stillOverWing) return
-    }
     const delay = window.matchMedia('(prefers-reduced-motion: reduce)').matches
       ? 0
       : HOVER_LEAVE_GRACE_MS
@@ -390,7 +390,7 @@ export function App(): React.JSX.Element {
       hoverLeaveTimerRef.current = null
       if (!gestureRef.current) setExpanded(false)
     }, delay)
-  }, [drag?.cutout, edge])
+  }, [])
 
   // Cursor samples are coalesced to one per frame: pointermove can fire far
   // faster than the compositor, and every extra sample is a wasted window move.
@@ -407,9 +407,7 @@ export function App(): React.JSX.Element {
 
   const onPillPointerDown = (event: React.PointerEvent<HTMLElement>): void => {
     if (event.button !== 0 || gestureRef.current) return
-    const handle = event.currentTarget
-    const pill = handle.closest('.pill')
-    if (!(pill instanceof HTMLElement)) return
+    const pill = event.currentTarget
     const rect = pill.getBoundingClientRect()
     gestureRef.current = {
       pointerId: event.pointerId,
@@ -425,7 +423,7 @@ export function App(): React.JSX.Element {
       started: false,
       frame: null
     }
-    handle.setPointerCapture(event.pointerId)
+    pill.setPointerCapture(event.pointerId)
   }
 
   const onPillPointerMove = (event: React.PointerEvent<HTMLElement>): void => {
@@ -466,13 +464,15 @@ export function App(): React.JSX.Element {
     window.notch.dragNotch({ phase: 'end', screenX: event.screenX, screenY: event.screenY })
   }
 
-  const hardwareNotch = edge === 'top' && Boolean(drag?.cutout)
-  const gestureHandlers = {
-    onPointerDown: onPillPointerDown,
-    onPointerMove: onPillPointerMove,
-    onPointerUp: onPillPointerUp,
-    onPointerCancel: onPillPointerUp
-  }
+  const working = snapshot.workingCount
+  const offline = snapshot.connection !== 'connected'
+  const status = offline
+    ? snapshot.connection === 'cli-missing'
+      ? 'Notch needs Orca installed to have anything to watch.'
+      : snapshot.connection === 'not-running'
+        ? 'Notch will pick up again when Orca starts.'
+        : snapshot.error ?? 'Orca did not answer. Trying again shortly.'
+    : null
 
   return (
     <div
@@ -484,7 +484,6 @@ export function App(): React.JSX.Element {
         // open, the panel reclaims the per-edge alignment so it cannot be
         // pushed off the display by a pill parked at the end of its travel.
         open ? 'panel-open' : '',
-        hardwareNotch ? 'hardware-notch' : '',
         drag?.floating ? 'floating' : '',
         turning ? 'turning' : ''
       ].filter(Boolean).join(' ')}
@@ -494,142 +493,86 @@ export function App(): React.JSX.Element {
         '--pill-dy': `${drag?.offsetY ?? 0}px`,
         '--pill-width': `${drag?.pillWidth ?? 276}px`,
         '--pill-height': `${drag?.pillHeight ?? 32}px`,
-        '--cutout-left': `${drag?.cutout?.x ?? 0}px`,
-        '--cutout-width': `${drag?.cutout?.width ?? 0}px`
+        '--panel-h': `${panelHeight}px`
       } as React.CSSProperties}
     >
       <div className={`notch-wrap ${open ? 'open' : ''}`}>
-        {statusFlash && !open && (
-          <span
-            key={statusFlash.id}
-            className={`pill-status-flash flash-${statusFlash.color}`}
-            aria-hidden="true"
-          />
+        {flash && !open && (
+          <span key={flash.id} className={`pill-status-flash flash-${flash.color}`} aria-hidden="true" />
         )}
         <div
-          className={`notch ${open ? 'open' : ''} status-${displayColor} ${takeover ? 'takeover-active' : ''}`}
+          className={`notch ${open ? 'open' : ''} status-${snapshot.color}`}
           onMouseEnter={onNotchMouseEnter}
           onMouseLeave={onNotchMouseLeave}
         >
           <div
             className="pill"
-            title="Drag to another screen edge"
-            {...(!hardwareNotch ? gestureHandlers : {})}
+            title="Drag to move"
+            onPointerDown={onPillPointerDown}
+            onPointerMove={onPillPointerMove}
+            onPointerUp={onPillPointerUp}
+            onPointerCancel={onPillPointerUp}
           >
-            <span className="pill-status pill-wing" {...(hardwareNotch ? gestureHandlers : {})}>
+            <span className="pill-status">
               <span className="dot beacon" />
-              <span className="pill-label">{label}</span>
+              <span className="pill-label">{pillLabel(snapshot)}</span>
             </span>
             <span className="pill-spacer" />
-            <span className="pill-agents pill-wing" {...(hardwareNotch ? gestureHandlers : {})}>
-              <span className="agent-count claude" aria-label={`${agentCounts.claude} Claude sessions`}><i />{agentCounts.claude}</span>
-              <span className="agent-count codex" aria-label={`${agentCounts.codex} Codex sessions`}><i />{agentCounts.codex}</span>
-            </span>
+            {working > 0 && (
+              <span className="pill-count" aria-label={`${working} working`}>
+                <i />{working}
+              </span>
+            )}
           </div>
 
           <div className="panel" aria-hidden={!open} inert={!open}>
-            {takeover && activeInteraction ? (
-              <InteractionTakeover
-                interaction={activeInteraction}
-                queueCount={interactions.length}
-                onDismiss={() => dismissInteraction(activeInteraction.id)}
-                onResponseAccepted={() => {
-                  dismissInteraction(activeInteraction.id)
-                  setConfirmation(activeInteraction.id)
-                  setExpanded(false)
-                }}
-                onOpenAgent={() => {
-                  dismissInteraction(activeInteraction.id)
-                  setExpanded(false)
-                }}
-              />
-            ) : confirmation ? (
-              <section className="interaction-confirmation" role="status">
-                <span className="confirmation-check">✓</span>
-                <strong>Answer sent</strong>
-                <small>The agent is continuing.</small>
-              </section>
-            ) : (
-              <>
-                <nav className="tabs">
-                  {TABS.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className={item.id === tab ? 'tab active' : 'tab'}
-                      onClick={() => {
-                        if (
-                          item.id === 'sessions' &&
-                          dismissedInteractions.length > 0 &&
-                          interactions.length > 0
-                        ) {
-                          setDismissedInteractions([])
-                        } else {
-                          setTab(item.id)
-                        }
-                      }}
-                    >
-                      {item.label}
-                      {item.id === 'tray' && attachments.length > 0 && <span className="badge">{attachments.length}</span>}
-                      {item.id === 'sessions' && interactions.length > 0 && <span className="badge danger">{interactions.length}</span>}
-                    </button>
-                  ))}
-                </nav>
-                <div className="panel-body">
-                  {tab === 'sessions' && <Sessions snapshot={snapshot} hooks={hooks} onToggleHooks={toggleHooks} />}
-                  {tab === 'usage' && (
-                    <Usage
-                      usage={usage}
-                      onRefresh={async () => {
-                        const next = await window.notch.refreshUsage()
-                        setUsage(next)
-                        return next
-                      }}
-                    />
-                  )}
-                  {tab === 'dispatch' && (
-                    <Dispatch
-                      attachments={attachments}
-                      usage={usage}
-                      onClearAttachments={(sent) => setAttachments((current) => {
-                        if (!sent) return []
-                        const remaining = [...current]
-                        for (const item of sent) {
-                          const index = remaining.indexOf(item)
-                          if (index >= 0) remaining.splice(index, 1)
-                        }
-                        return remaining
-                      })}
-                    />
-                  )}
-                  {tab === 'tray' && (
-                    <Tray
-                      attachments={attachments}
-                      onAdd={addAttachments}
-                      onRemove={(path) => setAttachments((previous) => previous.filter((item) => item !== path))}
-                      onClear={() => setAttachments([])}
-                    />
-                  )}
-                  {tab === 'settings' && (
-                    <Settings
-                      settings={settings}
-                      hooks={hooks}
-                      onToggleHooks={toggleHooks}
-                      onChange={setSettings}
-                    />
-                  )}
-                </div>
-                <footer className="panel-footer">
-                  <span className={`status-chip status-${displayColor}`}>
-                    {displayColor === 'blue' ? 'reviewing' : displayColor}
-                  </span>
-                  <span className="footer-actions">
-                    <span>{snapshot.scannedAt ? `scan ${relativeTime(snapshot.scannedAt)}` : 'scanning'}</span>
-                    <button type="button" className="link" onClick={() => window.notch.quit()}>Quit</button>
-                  </span>
-                </footer>
-              </>
-            )}
+            <div className="panel-inner" ref={panelInnerRef}>
+              {snapshot.items.map((item) => (
+                <Card
+                  key={`${item.paneKey}:${item.kind}`}
+                  item={item}
+                  now={now}
+                  onOpened={() => setExpanded(false)}
+                />
+              ))}
+
+              {snapshot.items.length === 0 && (
+                <p className="empty">
+                  {status ?? (working > 0
+                    ? 'Nothing needs you. You will hear a ping when one finishes or asks.'
+                    : 'Nothing needs you.')}
+                </p>
+              )}
+              {snapshot.items.length > 0 && status && <p className="empty small">{status}</p>}
+
+              <footer className="panel-footer">
+                <span className="footer-status">
+                  {offline
+                    ? 'Orca offline'
+                    : working > 0
+                      ? `${working} still working`
+                      : `${snapshot.agentCount} agent${snapshot.agentCount === 1 ? '' : 's'} idle`}
+                </span>
+                <span className="footer-actions">
+                  <button
+                    type="button"
+                    className="link dim"
+                    aria-pressed={settings.sound}
+                    onClick={() => {
+                      const sound = !settings.sound
+                      setSettings({ ...settings, sound })
+                      void window.notch.updateSettings({ sound })
+                      if (sound) playSound('ready')
+                    }}
+                  >
+                    {settings.sound ? 'Sound on' : 'Sound off'}
+                  </button>
+                  <button type="button" className="link dim" onClick={() => window.notch.quit()}>
+                    Quit
+                  </button>
+                </span>
+              </footer>
+            </div>
           </div>
         </div>
       </div>

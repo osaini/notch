@@ -1,135 +1,106 @@
 # Contributing
 
-## Supported platforms
+Notch is a Windows-only Electron app with one job: tell you when an Orca agent finishes or needs
+you while Orca is out of view. Changes that keep it small are the ones most likely to be merged.
 
-Windows is the platform this app shipped on and the one it is verified against.
-macOS support is **in progress**: everything platform-specific now sits behind
-`src/main/platform/`, with `win32/` complete and `darwin/` a set of typed stubs.
-
-If you are working on the macOS side, read [PORTING.md](PORTING.md) first. Several
-of the obvious implementations are wrong in ways that are silent, and that file
-says which and why.
-
-Linux is not supported; the app shows an error dialog and exits.
-
-## Prerequisites
-
-- Windows 10 or 11, or macOS
-- Node 22+
-- [Claude Code](https://claude.com/claude-code); optionally the Codex CLI
-- A terminal for dispatch. On Windows that is Windows Terminal (`wt.exe`), with a
-  safely encoded PowerShell fallback; the primary path assumes `wt`.
-
-## Getting started
+## Setup
 
 ```sh
 npm install
 npm run dev
 ```
 
-`npm run icons` is deliberately **not** part of this. `build/icon.svg`, `icon.ico`
-and `icon.png` are all committed, so a fresh checkout needs no rasterizer. Run it
-by hand only when you change the SVG, and commit the regenerated files — CI fails a
-pull request that changes one without the other.
+You need Node 22+, Windows, and [Orca](https://github.com/stablyai/orca) installed and running.
+`npm run dev` starts the app with hot reload for the interface; changes under `src/main` need a
+restart.
 
-`npm run dev` runs electron-vite with hot reload. To run a production build
-locally instead:
+Three environment variables help while working on it:
 
-```sh
-npm run build
-npm run launcher:install   # Windows only: Start-menu shortcut for this checkout
+| Variable | Effect |
+| --- | --- |
+| `NOTCH_ALWAYS_SHOW=1` | Keeps the notch on screen even while Orca is visible, so you can see it while working in Orca. |
+| `NOTCH_DEBUG=1` | Logs why the notch showed or hid: each visibility reading, each sound, each show and hide. |
+| `NOTCH_ORCA_CLI=<path>` | Uses this `orca.exe` instead of the one on `PATH`. |
+
+## Layout
+
 ```
-
-The shortcut targets the repo's own Electron binary with the repo as its
-argument, so it always launches whatever is in `out/` — no reinstall needed
-after a rebuild. It is a Windows-only convenience and refuses to run elsewhere;
-on macOS use `npm run dev`.
+src/main/index.ts            wiring: when the notch is on screen, IPC, tray
+src/main/windows.ts          the overlay window, drag and hover geometry
+src/main/orca/cli.ts         every call to the `orca` command
+src/main/orca/monitor.ts     one current picture of Orca's agents; the actions
+src/main/orca/attention.ts   what counts as "needs you" and "ready"; when to ping   (pure)
+src/main/orca/promptMenu.ts  reading a numbered menu off a terminal screen          (pure)
+src/main/orca/orcaWindow.ts  whether Orca is visible; bringing it to the front
+src/main/orca/bridge.ts      the pipe the Orca plugin writes to
+src/main/orca/plugin.ts      installing the plugin into Orca, with consent
+src/renderer/                the pill and the list
+orca-plugin/                 the Orca plugin
+```
 
 ## Checks
 
-Run these before opening a pull request:
-
 ```sh
-npm run typecheck            # main, renderer, and scripts
-npm run test:status-flash
-npm run test:pill-geometry
-npm run test:interactions
-npm run test:cowork             # Cowork discovery, against a fixture tree
-npm run test:platform-contract  # both platforms' contracts, on either OS
-npm run test:hook-migration     # the 0.1.x -> 0.2.0 hook marker migration
-npm run test:tray-icons      # runs under Electron
-npm run bugs:test            # debug-orchestrator unit tests
+npm run typecheck
+npm test                 # attention rules, menu parsing, helper output, pill geometry
+npm run test:tray-icons  # renders the tray icons under Electron
+npm run test:plugin      # the plugin's own tests; needs the `orca` command
+npm run build
 ```
 
-CI runs all of the above on `windows-latest` **and** `macos-latest`, with
-`fail-fast` disabled so one platform's failure never hides the other's. A red
-Windows leg is never acceptable, even when macOS is green.
+CI runs all of these except `test:plugin`, which needs Orca.
 
-### No native dependencies
+The two modules marked pure above hold the rules that matter most, and they are tested against
+real captures. If you change what counts as waiting, or how a menu is read, add the terminal
+screen or agent row that motivated it to `scripts/testPromptMenu.ts` or `scripts/testAttention.ts`.
 
-Runtime `dependencies` must stay exactly `["ws"]`, and CI enforces it. Having no
-native addons is what lets the same source run on both platforms with nothing to
-recompile — `active-win`, `sharp` and `node-mac-permissions` are all off the table.
-If you think you need one, open an issue first.
+### What the tests do not cover
 
-### `npm run verify` is not side-effect-free
+The window walk in `orcaWindow.ts` and everything that talks to a live Orca are checked by hand.
+Before a change to either, run through this with `NOTCH_DEBUG=1`:
 
-It exercises the real subsystems against your actual `~/.claude` directory,
-including **installing and uninstalling hooks in `~/.claude/settings.json`**.
-Run it deliberately, on your own machine, and check that it restores cleanly.
-It is deliberately excluded from CI.
+1. With Orca visible, the notch is hidden. Cover Orca with another window: the notch appears within
+   about a second. Uncover it: the notch disappears at once.
+2. With Orca visible on one monitor and another app focused on a second monitor, the notch stays
+   hidden.
+3. Minimize Orca and have an agent ask a question. You hear the question sound, the list opens by
+   itself, and the options match the terminal.
+4. Click an option. The agent continues, and you hear the finished sound when it is done.
+5. Click a card. Orca comes to the front on that terminal, and the notch hides.
+
+## Rules
+
+- **Talk to Orca only through the `orca` command.** No private sockets, no reading Orca's files.
+- **Spawn with an argument array, never through a shell.** Terminal handles and screen text must
+  not be able to become command syntax.
+- **Never type anything but a menu option's number or the right-arrow key**, and never without
+  re-reading the terminal first. See `press` in `src/main/orca/monitor.ts`.
+- **No runtime dependencies and no native addons.** The app has none; CI fails if one is added.
+  Window inspection is done by a PowerShell helper for this reason.
+- **Keep the plugin's access at `agent:read`.** It only needs to say that something changed.
+
+## Icons
+
+`build/icon.svg` is the source. `build/icon.ico` and `build/icon.png` are generated from it and
+committed. If you change the SVG, run `npm run icons` and commit all three.
 
 ## Packaging
 
 ```sh
-npm run package    # unpacked build for the host platform, in release/
-npm run dist       # installer for the host platform
-npm run dist:win   # force the Windows target
-npm run dist:mac   # force the macOS target
+npm run dist
 ```
 
-The configuration lives in `electron-builder.yml` rather than `package.json`
-specifically so it can carry comments — several settings look wrong and are not.
-Read them before changing any of them. In particular, `appId` is a persisted
-identity, not a name: it decides `app.getPath('userData')`, so changing it orphans
-the user's settings, usage cache and paired phones.
+This writes an unsigned NSIS installer to `release\`. `appId` in `electron-builder.yml` decides
+where settings are stored and must not change.
 
-Things that look wrong and are not:
+If the checkout is inside an Orca workspace, packaging can fail with `EPERM ... rename
+'release\win-unpacked.tmp'`: something holds a file in the freshly unpacked folder open, and it
+stays held. Build to a folder outside the workspace instead:
 
-- **`signAndEditExecutable: false`** (Windows). electron-builder's rcedit step
-  needs symlink privileges to unpack its archive, which is not a reasonable thing
-  to require of a contributor. `scripts/stampExecutableIcon.cjs` runs from the
-  `afterPack` dispatcher and applies the icon with `resedit` in pure JS instead.
-  Please don't re-enable rcedit without checking that a non-elevated build
-  still works.
-- **The Windows installer is unsigned.** SmartScreen will show "Windows protected
-  your PC" on first run; "More info" → "Run anyway" proceeds. Signing needs a
-  certificate the project does not have.
-- **`identity: null` plus an ad-hoc `codesign`** (macOS). There is no Apple
-  Developer ID, and arm64 macOS refuses to execute a *wholly* unsigned binary — so
-  "unsigned" here has to mean "signed with the ad-hoc identity", which asserts
-  nothing and needs no certificate. `scripts/adhocSignMac.cjs` does that in
-  `afterPack`. **Do not enable `hardenedRuntime`, entitlements, or notarization**:
-  all three require a Developer ID, and turning them on produces failures that
-  look like configuration bugs.
-- **The macOS icon is a PNG, not an `.icns`.** electron-builder derives the `.icns`
-  from any ≥512px PNG, so there is nothing to generate or keep in sync.
+```sh
+npm run build
+npx electron-builder --config.directories.output=%TEMP%\notch-release
+```
 
-## Code style
-
-There is no linter config — match the surrounding code. Two things worth
-knowing, because they are load-bearing rather than stylistic:
-
-- **Comments explain *why*.** The codebase leans on them for the non-obvious
-  mechanics (window geometry, the drag physics, hook timeouts). Follow that.
-- **Validate at the IPC boundary.** Anything crossing from the renderer into
-  `src/main` gets shape-checked in main, not just typed. See
-  `parseDispatchRequest` in `src/main/index.ts`.
-
-New platform-specific behaviour belongs in `src/main/platform/`, not in a
-`process.platform` check at the call site. `platform/index.ts` is meant to be the
-only place in the app that branches on the OS.
-
-If you are touching the mobile bridge or the dispatcher, read
-[SECURITY.md](SECURITY.md) first — both are deliberately powerful, and changes
-there need to keep the guarantees that file describes.
+Do not run the unpacked `Notch.exe` from a build folder if **Start with Windows** is on: a packaged
+build registers its own path as the login item.

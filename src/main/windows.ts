@@ -20,14 +20,11 @@ function isExternallyOpenable(url: string): boolean {
 import {
   NOTCH_POSITION_PRESETS,
   type AppSettings,
-  type DisplayOption,
   type NotchDragInput,
   type NotchDragState,
   type NotchPosition,
   type ScreenEdge
 } from '@shared/types'
-import { platform } from './platform'
-import type { OverlayIntegration } from './platform/types'
 
 /**
  * The overlay window is a fixed-size transparent sheet pinned to an edge of a
@@ -80,7 +77,6 @@ const CURSOR_POLL_MS = 200
 /** Pill geometry inside the overlay; mirrors --pill-h and the wrap size in styles.css. */
 export const PILL_THICKNESS = 32
 export const PILL_LENGTH = 276
-export const HARDWARE_PILL_LENGTH = 476
 /** Maximum along-edge distance from a named preset before drag snaps to it. */
 const PRESET_SNAP_DISTANCE = 44
 /** How far past its resting line the pill must be pulled to fly free of the edge. */
@@ -123,14 +119,11 @@ interface DragSession {
   /** Which edge the pill is currently previewing; its axis is the pill's shape. */
   edge: ScreenEdge
   floating: boolean
-  /** Keeps the hardware-width rail stable until this gesture is released. */
-  hardware: { thickness: number; cutout: Electron.Rectangle } | null
 }
 
 interface PillGeometry {
   width: number
   height: number
-  cutout?: Electron.Rectangle
 }
 
 interface MotionState {
@@ -164,25 +157,6 @@ function roundCoord(value: number): number {
   return rounded === 0 ? 0 : rounded
 }
 
-/** Visible hit rectangles for a collapsed rail; the physical cutout is never one. */
-export function visiblePillRegions(
-  bounds: Electron.Rectangle,
-  cutout: Electron.Rectangle | null
-): Electron.Rectangle[] {
-  if (!cutout) return [{ ...bounds }]
-  const leftWidth = Math.max(0, cutout.x - bounds.x)
-  const rightX = Math.min(bounds.x + bounds.width, cutout.x + cutout.width)
-  const rightWidth = Math.max(0, bounds.x + bounds.width - rightX)
-  return [
-    ...(leftWidth > 0
-      ? [{ x: bounds.x, y: bounds.y, width: leftWidth, height: bounds.height }]
-      : []),
-    ...(rightWidth > 0
-      ? [{ x: rightX, y: bounds.y, width: rightWidth, height: bounds.height }]
-      : [])
-  ]
-}
-
 export class NotchWindow {
   private win: BrowserWindow | null = null
   private interactive: boolean | null = null
@@ -193,23 +167,15 @@ export class NotchWindow {
   private drag: DragSession | null = null
   private appliedOrigin: Point | null = null
   private sentDragState: NotchDragState | null = null
-  private settledGeometry: PillGeometry = { width: PILL_LENGTH, height: PILL_THICKNESS }
   private peekUntil = 0
+  /** Whether the notch should be on screen at all; see `setShown`. */
+  private shown = false
   private settings: AppSettings = {
     position: { displayId: null, edge: 'top', offset: 0.5 },
     launchAtLogin: false,
-    theme: 'dark',
-    mobileBridge: false
+    sound: true,
+    alwaysShow: false
   }
-
-  /**
-   * `overlay` is injected so `testPillGeometry.ts` can pin the geometry against a
-   * known rect rather than whatever the host OS reports — which is what lets the
-   * pill numbers stay covered on a macOS CI leg. The default is the real
-   * platform, and on Windows it returns `display.bounds`, exactly as the geometry
-   * read it before the extraction.
-   */
-  constructor(private readonly overlay: OverlayIntegration = platform.overlay) {}
 
   create(): BrowserWindow {
     const win = new BrowserWindow({
@@ -227,9 +193,8 @@ export class NotchWindow {
       skipTaskbar: true,
       focusable: true,
       show: false,
-      // Window `type` is platform-specific: 'toolbar' on Windows keeps the
-      // overlay out of Alt-Tab, and macOS has no such type at all.
-      ...this.overlay.windowOptions(),
+      // A tool window stays out of Alt-Tab, which is what an overlay wants.
+      type: 'toolbar',
       webPreferences: {
         preload: join(__dirname, '../preload/index.js'),
         // The preload only touches `electron` itself, so it has nothing to lose
@@ -245,12 +210,15 @@ export class NotchWindow {
     // focused; it keeps the notch above the taskbar and above maximised apps.
     win.setAlwaysOnTop(true, 'screen-saver')
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-    this.overlay.afterCreate(win)
     this.setInteractive(false)
     this.startCursorWatch()
     this.reposition(false)
 
-    win.once('ready-to-show', () => win.showInactive())
+    // Stays hidden until `setShown(true)`: the notch only appears once it is
+    // known that Orca is out of view.
+    win.once('ready-to-show', () => {
+      if (this.shown) win.showInactive()
+    })
 
     // A reload (or a dev-server hot swap) mid-gesture leaves no renderer to
     // send the release, so drop the session rather than pinning the window.
@@ -323,16 +291,6 @@ export class NotchWindow {
     }
   }
 
-  getDisplays(): DisplayOption[] {
-    const primaryId = screen.getPrimaryDisplay().id
-    return screen.getAllDisplays().map((display, index) => ({
-      id: String(display.id),
-      label: `Display ${index + 1} · ${display.bounds.width}×${display.bounds.height}`,
-      primary: display.id === primaryId,
-      bounds: { ...display.bounds }
-    }))
-  }
-
   applySettings(settings: AppSettings, animate = true): void {
     this.settings = settings
     // A live drag owns the position; the settings write it produces at the end
@@ -361,8 +319,7 @@ export class NotchWindow {
     this.stopMotion()
     const edge = this.settings.position.edge
     const display = this.displayFor(this.settings.position)
-    const geometry = this.pillGeometryFor(this.settings.position, display)
-    this.settledGeometry = geometry
+    const geometry = this.compactGeometry(edge)
     const origin = this.windowOriginFor(pill, edge, display, geometry)
     this.win.setBounds({ ...origin, width: OVERLAY_WIDTH, height: OVERLAY_HEIGHT })
     this.appliedOrigin = origin
@@ -383,8 +340,7 @@ export class NotchWindow {
       if (this.motion) this.reposition(false)
       const edge = this.settings.position.edge
       const display = this.displayFor(this.settings.position)
-      const hardware = this.hardwareGeometry(this.settings.position, display)
-      const geometry = hardware ?? this.compactGeometry(edge)
+      const geometry = this.compactGeometry(edge)
       const grab = this.axisOf(edge) === 'horizontal' ? input.grabX ?? 0 : input.grabY ?? 0
       this.drag = {
         grabAlong: clamp(
@@ -393,22 +349,13 @@ export class NotchWindow {
           (this.axisOf(edge) === 'horizontal' ? geometry.width : geometry.height) / 2
         ),
         edge,
-        floating: false,
-        hardware: hardware
-          ? { thickness: hardware.height, cutout: { ...hardware.cutout! } }
-          : null
+        floating: false
       }
       // Freeze `paint` at what is on screen right now, not the plain per-edge
       // anchor: near the ends of the travel the resting pill is already drawn
       // off-centre, and starting from the anchor would jolt it on first frame.
-      const resting = this.settings.position
       this.beginDragMotion(
-        this.restPaint(
-          this.pillCentreFor(resting),
-          edge,
-          this.displayFor(resting),
-          geometry
-        )
+        this.restPaint(this.pillCentreFor(this.settings.position), edge, display, geometry)
       )
     }
 
@@ -490,12 +437,38 @@ export class NotchWindow {
   }
 
   /**
+   * Puts the notch on screen or takes it off.
+   *
+   * Hiding collapses first: a panel left open under a hidden window would come
+   * back open, and interactive, the next time the notch appears.
+   */
+  setShown(shown: boolean): void {
+    if (this.shown === shown) return
+    this.shown = shown
+    if (!this.win || this.win.isDestroyed()) return
+    if (shown) {
+      this.reposition(false)
+      this.win.setAlwaysOnTop(true, 'screen-saver')
+      this.win.showInactive()
+      return
+    }
+    this.peekUntil = 0
+    this.win.webContents.send('notch:force-collapse')
+    this.setInteractive(false)
+    this.win.hide()
+  }
+
+  isShown(): boolean {
+    return this.shown
+  }
+
+  /**
    * Expands the panel briefly so a re-launch from the Start menu has visible
    * feedback. Nothing tears the peek down: once `peekUntil` lapses the cursor
    * watch collapses it on the next tick, exactly as a hover-out would.
    */
   peek(ms = 1500): void {
-    if (!this.win || this.win.isDestroyed()) return
+    if (!this.win || this.win.isDestroyed() || !this.shown) return
     this.win.setAlwaysOnTop(true, 'screen-saver')
     this.win.showInactive()
     this.peekUntil = Date.now() + ms
@@ -511,19 +484,18 @@ export class NotchWindow {
     if (this.cursorTimer) return
     this.cursorTimer = setInterval(() => {
       if (!this.win || this.win.isDestroyed()) return this.stopCursorWatch()
-      // Hover has no say while the notch is being dragged, is settling, or is
-      // holding a peek open away from the cursor.
-      if (this.drag || this.motion || Date.now() < this.peekUntil) return
+      // Hover has no say while the notch is off screen, being dragged, settling,
+      // or holding a peek open away from the cursor.
+      if (!this.shown || this.drag || this.motion || Date.now() < this.peekUntil) return
       const point = screen.getCursorScreenPoint()
       const b = this.win.getBounds()
       if (!this.interactive) {
-        const { bounds: pill, cutout } = this.collapsedPillBounds()
-        const overPill = visiblePillRegions(pill, cutout).some((region) =>
-          point.x >= region.x &&
-          point.x < region.x + region.width &&
-          point.y >= region.y &&
-          point.y < region.y + region.height
-        )
+        const pill = this.collapsedPillBounds()
+        const overPill =
+          point.x >= pill.x &&
+          point.x < pill.x + pill.width &&
+          point.y >= pill.y &&
+          point.y < pill.y + pill.height
         if (overPill) {
           // Make the transparent native surface interactive before asking the
           // renderer to animate. Switching it in the middle of the first CSS
@@ -546,29 +518,14 @@ export class NotchWindow {
    * from the window, because near the ends of the travel the pill is drawn
    * off-centre inside a window that has been held inside the display.
    */
-  private collapsedPillBounds(): {
-    bounds: Electron.Rectangle
-    cutout: Electron.Rectangle | null
-  } {
-    const display = this.displayFor(this.settings.position)
+  private collapsedPillBounds(): Electron.Rectangle {
     const centre = this.pillCentreFor(this.settings.position)
-    const geometry = this.pillGeometryFor(this.settings.position, display)
-    const bounds = {
+    const geometry = this.compactGeometry(this.settings.position.edge)
+    return {
       x: roundCoord(centre.x - geometry.width / 2),
       y: roundCoord(centre.y - geometry.height / 2),
       width: geometry.width,
       height: geometry.height
-    }
-    return {
-      bounds,
-      cutout: geometry.cutout
-        ? {
-            x: bounds.x + geometry.cutout.x,
-            y: bounds.y + geometry.cutout.y,
-            width: geometry.cutout.width,
-            height: geometry.cutout.height
-          }
-        : null
     }
   }
 
@@ -595,62 +552,9 @@ export class NotchWindow {
       : { width: PILL_THICKNESS, height: PILL_LENGTH }
   }
 
-  /**
-   * A hardware rail is valid only where the physical cutout actually is: the
-   * top-centre preset of a display whose cutout is itself centred. AppKit data
-   * that is off-screen or too wide for the overlay degrades to the compact pill.
-   */
-  private hardwareGeometry(
-    position: NotchPosition,
-    display: Electron.Display
-  ): PillGeometry | null {
-    if (position.edge !== 'top' || Math.abs(position.offset - 0.5) > 0.001) return null
-    const cutout = this.overlay.displayCutout(display)
-    if (!cutout) return null
-    const displayCentre = display.bounds.x + display.bounds.width / 2
-    const cutoutCentre = cutout.x + cutout.width / 2
-    const railLeft = displayCentre - HARDWARE_PILL_LENGTH / 2
-    if (
-      Math.abs(cutoutCentre - displayCentre) >= 1 ||
-      Math.abs(cutout.y - display.bounds.y) >= 1 ||
-      cutout.width <= 0 ||
-      cutout.height <= 0 ||
-      railLeft < display.bounds.x ||
-      railLeft + HARDWARE_PILL_LENGTH > display.bounds.x + display.bounds.width
-    ) {
-      return null
-    }
-    return {
-      width: HARDWARE_PILL_LENGTH,
-      height: cutout.height,
-      cutout: {
-        x: cutout.x - railLeft,
-        y: 0,
-        width: cutout.width,
-        height: cutout.height
-      }
-    }
-  }
-
-  private pillGeometryFor(position: NotchPosition, display: Electron.Display): PillGeometry {
-    return this.hardwareGeometry(position, display) ?? this.compactGeometry(position.edge)
-  }
-
+  /** The collapsed pill's shape on `edge`. It is the same size on every display. */
   private motionGeometry(edge: ScreenEdge): PillGeometry {
-    const hardware = this.drag?.hardware
-    if (!hardware) {
-      return edge === this.settings.position.edge
-        ? this.settledGeometry
-        : this.compactGeometry(edge)
-    }
-    if (this.axisOf(edge) === 'horizontal') {
-      return {
-        width: HARDWARE_PILL_LENGTH,
-        height: hardware.thickness,
-        ...(edge === 'top' ? { cutout: { ...hardware.cutout } } : {})
-      }
-    }
-    return { width: hardware.thickness, height: HARDWARE_PILL_LENGTH }
+    return this.compactGeometry(edge)
   }
 
   /** Where the renderer draws the pill's centre inside the overlay, per edge. */
@@ -708,23 +612,11 @@ export class NotchWindow {
    * and the resting position all share this, which keeps release from jumping.
    */
   /**
-   * The rect the pill is allowed to occupy on `display`.
-   *
-   * Every geometry method below goes through this rather than reading
-   * `display.bounds` directly, because "the whole display" is a Windows answer:
-   * the notch is meant to sit over the taskbar there. On macOS the same rect
-   * would put a top-centre pill under the menu bar, and on a notched MacBook
-   * behind the camera housing. Note this is deliberately NOT what `getDisplays`
-   * reports — that describes the physical monitor to the user in Settings.
+   * The rect the pill is allowed to occupy on `display`: all of it. `bounds`,
+   * not `workArea`, on purpose — the notch is meant to sit over the taskbar.
    */
-  private pillArea(display: Electron.Display, edge?: ScreenEdge): Electron.Rectangle {
-    const area = this.overlay.pillArea(display)
-    if (edge !== 'top' || !this.motionGeometry('top').cutout) return area
-    const cutout = this.overlay.displayCutout(display)
-    if (!cutout) return area
-    const bottom = area.y + area.height
-    if (cutout.y >= bottom) return area
-    return { x: area.x, y: cutout.y, width: area.width, height: bottom - cutout.y }
+  private pillArea(display: Electron.Display, _edge?: ScreenEdge): Electron.Rectangle {
+    return display.bounds
   }
 
   private alongRange(
@@ -786,16 +678,6 @@ export class NotchWindow {
   /** The screen point the pill's centre rests at for a persisted position. */
   private pillCentreFor(position: NotchPosition): Point {
     const display = this.displayFor(position)
-    const hardware = this.hardwareGeometry(position, display)
-    if (hardware?.cutout) {
-      const cutout = this.overlay.displayCutout(display)
-      if (cutout) {
-        return {
-          x: display.bounds.x + display.bounds.width / 2,
-          y: cutout.y + hardware.height / 2
-        }
-      }
-    }
     const bounds = this.pillArea(display, position.edge)
     const { lo, travel } = this.alongRange(position.edge, display)
     const along = lo + travel * clamp(position.offset, 0, 1)
@@ -965,8 +847,7 @@ export class NotchWindow {
   ): void {
     // Lands on the drawn position the pill will hold at rest, which near the
     // ends of the travel is offset from the plain per-edge anchor.
-    const geometry = this.pillGeometryFor(this.settings.position, display)
-    this.settledGeometry = geometry
+    const geometry = this.compactGeometry(edge)
     const paintTarget = this.restPaint(pill, edge, display, geometry)
     const current = this.motion
     const from = {
@@ -1099,8 +980,7 @@ export class NotchWindow {
       offsetX: Math.round(offset.x * 10) / 10,
       offsetY: Math.round(offset.y * 10) / 10,
       pillWidth: geometry.width,
-      pillHeight: geometry.height,
-      ...(geometry.cutout ? { cutout: { ...geometry.cutout } } : {})
+      pillHeight: geometry.height
     }
     const previous = this.sentDragState
     if (
@@ -1112,10 +992,6 @@ export class NotchWindow {
       previous.offsetY === next.offsetY &&
       previous.pillWidth === next.pillWidth &&
       previous.pillHeight === next.pillHeight &&
-      previous.cutout?.x === next.cutout?.x &&
-      previous.cutout?.y === next.cutout?.y &&
-      previous.cutout?.width === next.cutout?.width &&
-      previous.cutout?.height === next.cutout?.height &&
       Math.abs(previous.detach - next.detach) < 0.004
     ) {
       return
@@ -1136,8 +1012,7 @@ export class NotchWindow {
     const position = this.settings.position
     const display = this.displayFor(position)
     const pill = this.pillCentreFor(position)
-    const geometry = this.pillGeometryFor(position, display)
-    this.settledGeometry = geometry
+    const geometry = this.compactGeometry(position.edge)
     const paint = this.restPaint(pill, position.edge, display, geometry)
     const offset = this.paintOffset(paint)
     return {
@@ -1148,8 +1023,7 @@ export class NotchWindow {
       offsetX: Math.round(offset.x * 10) / 10,
       offsetY: Math.round(offset.y * 10) / 10,
       pillWidth: geometry.width,
-      pillHeight: geometry.height,
-      ...(geometry.cutout ? { cutout: { ...geometry.cutout } } : {})
+      pillHeight: geometry.height
     }
   }
 

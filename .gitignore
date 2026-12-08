@@ -1,11 +1,10 @@
 node_modules/
 out/
 release/
-mobile/dist/
 *.log
 
-# bug-orchestration runs: raw model output and temporary worktrees
-.debug-runs/
+# typings Orca writes into the plugin folder
+orca-plugin/.orca/
 
 # build info
 *.tsbuildinfo

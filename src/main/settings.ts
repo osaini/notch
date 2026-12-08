@@ -1,10 +1,9 @@
 import { EventEmitter } from 'node:events'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import type { AppSettings, AppSettingsPatch, ScreenEdge, ThemePreference } from '@shared/types'
+import type { AppSettings, AppSettingsPatch, ScreenEdge } from '@shared/types'
 
 const EDGES = new Set<ScreenEdge>(['top', 'bottom', 'left', 'right'])
-const THEMES = new Set<ThemePreference>(['dark', 'light', 'system'])
 
 export const DEFAULT_SETTINGS: AppSettings = {
   position: {
@@ -13,9 +12,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
     offset: 0.5
   },
   launchAtLogin: false,
-  theme: 'dark',
-  mobileBridge: false
+  sound: true,
+  alwaysShow: false
 }
+
+/**
+ * Keys only the pre-Orca Notch wrote. Finding one means this file predates the
+ * rescope, when the notch was a general agent dashboard parked wherever suited
+ * that — so its position is not carried over, and the notch starts where the
+ * new one belongs: top centre. Everything else in the file still applies.
+ */
+const LEGACY_KEYS = ['theme', 'mobileBridge']
 
 function clampOffset(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
@@ -25,8 +32,9 @@ function clampOffset(value: unknown, fallback: number): number {
 function normalize(raw: unknown, current = DEFAULT_SETTINGS): AppSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return current
   const value = raw as Record<string, unknown>
+  const legacy = LEGACY_KEYS.some((key) => key in value)
   const rawPosition =
-    value.position && typeof value.position === 'object' && !Array.isArray(value.position)
+    !legacy && value.position && typeof value.position === 'object' && !Array.isArray(value.position)
       ? (value.position as Record<string, unknown>)
       : {}
   const edge = EDGES.has(rawPosition.edge as ScreenEdge)
@@ -45,11 +53,8 @@ function normalize(raw: unknown, current = DEFAULT_SETTINGS): AppSettings {
     },
     launchAtLogin:
       typeof value.launchAtLogin === 'boolean' ? value.launchAtLogin : current.launchAtLogin,
-    theme: THEMES.has(value.theme as ThemePreference)
-      ? (value.theme as ThemePreference)
-      : current.theme,
-    mobileBridge:
-      typeof value.mobileBridge === 'boolean' ? value.mobileBridge : current.mobileBridge
+    sound: typeof value.sound === 'boolean' ? value.sound : current.sound,
+    alwaysShow: typeof value.alwaysShow === 'boolean' ? value.alwaysShow : current.alwaysShow
   }
 }
 
@@ -58,8 +63,8 @@ export class SettingsStore extends EventEmitter {
   private value: AppSettings = DEFAULT_SETTINGS
   private startupValueAuthoritative = false
   /**
-   * Settings can arrive faster than the filesystem can persist them (the
-   * position slider is the common case). Keep the merge, write, and event in
+   * Settings can arrive faster than the filesystem can persist them (a drag
+   * landing while a tray toggle is still being written, say). Keep the merge, write, and event in
    * one ordered transaction so concurrent callers neither race over the same
    * temporary file nor let an older snapshot win on disk.
    */

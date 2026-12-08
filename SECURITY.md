@@ -1,91 +1,73 @@
 # Security
 
-## Reporting a vulnerability
+Notch is a small overlay that watches Orca and can type into Orca's terminals. This page says
+exactly what it can do, so you can decide whether that is acceptable on your machine.
 
-Please report security issues privately through
-[GitHub Security Advisories](https://github.com/osaini/notch/security/advisories/new)
-rather than opening a public issue. Expect an initial response within a week.
+## What Notch can do
 
-## Threat model
+**It runs Orca's `orca` command as you.** That is its only way of reading or changing anything in
+Orca. The commands it runs are fixed:
 
-Read this before installing. Notch is a control surface for coding agents, and
-several of its features exist specifically to *reduce* friction around approval
-prompts. That is useful and it is also the risk.
+| Command | Why |
+| --- | --- |
+| `orca worktree ps` | Read the status of every agent |
+| `orca terminal list` | Find a terminal's title and handle |
+| `orca terminal read --screen` | Read the menu an agent is showing |
+| `orca terminal send` | Type a menu option's number |
+| `orca terminal switch` | Show a terminal in Orca |
+| `orca open` | Ask Orca to show its window |
+| `orca plugin dev load` | Install the plugin, when you ask it to |
 
-### What the app can do on your machine
+**It can type into a terminal, narrowly.** The only text Notch ever sends is a menu option's own
+number (one or two digits) or a right-arrow key. It decides what to send in the main process, from
+the menu it has just read off the terminal, never from text supplied by its user interface. Before
+sending, it reads the terminal again and sends only if the same menu is still on screen. A click
+that arrives after the prompt has changed is refused.
 
-- **Launches agents in terminals.** The Dispatch tab spawns `claude`, `codex`,
-  or a pair of them in a terminal, in a directory you choose, and it can request
-  `bypassPermissions` / `--dangerously-bypass-approvals-and-sandbox`. Anything
-  that can drive the renderer can therefore run code as you, in any directory.
-  Arguments are always passed as an argv array, never as a shell string, so
-  prompt text cannot inject extra commands — but the dispatch itself is real.
-- **Edits `~/.claude/settings.json`.** Turning on Permission controls installs
-  hook entries pointing at a local listener. A one-time pristine backup is
-  written first, and uninstalling restores it.
-- **Reads your Claude credentials.** The Usage tab reads the OAuth token from
-  `~/.claude/.credentials.json` to call `https://api.anthropic.com`. That is
-  the only outbound host the app contacts. There is no telemetry.
-- **Reads session transcripts** under `~/.claude` to derive status and usage.
+This still matters. Clicking **Yes** on an approval prompt in the notch approves that tool call,
+the same as pressing `1` in the terminal. Read the prompt before you click it.
 
-### The phone companion is off by default
+**It reads your terminals' screens.** To show a question's options, Notch reads the rendered screen
+of a terminal that is waiting on you. That text stays in memory on your machine and is shown in the
+notch. It is never written to disk or sent anywhere.
 
-`Settings → Phone companion → Allow phone access` starts an HTTP server bound
-to **all interfaces**, not just loopback. When it is on:
+**It watches window positions.** A PowerShell helper lists the top-level windows on your desktop,
+their positions and which process owns them, to work out whether Orca is covered. It reads no
+window contents and no titles other than whether a window has one.
 
-- A paired phone can dispatch agents and send messages to running sessions,
-  using `--permission-mode dontAsk` and `approval_policy="never"`. Pairing a
-  device grants it unattended code execution in your projects.
-- Traffic is **plain HTTP**. The device token travels in cleartext over your
-  network on every request. Anyone who can observe the segment can replay it
-  until the token expires (30 days).
-- Pairing uses a 6-digit code with a 10-minute lifetime, rate limited to 8
-  attempts per IP per 5 minutes and 24 attempts globally per issued code.
-  Device tokens are stored SHA-256 hashed.
+**It can bring Orca to the front.** Only when you click a card.
 
-Only enable it on a network you trust, and never port-forward it or expose it
-through a tunnel. `Unpair all phones` revokes every device immediately.
+## What Notch cannot do
 
-### Project invariants
+- It makes no network requests. There is no telemetry, no update check and no account.
+- It does not read or change `~/.claude/settings.json` or any agent's configuration.
+- It does not start agents, run commands of its own, or read your files.
 
-These are not style preferences. They are properties the threat model above
-depends on, and a change that breaks one is a security regression even if
-everything still works.
+## The Orca plugin
 
-- **User-controlled values never enter shell or terminal-command syntax.**
-  Launching is always `(executable, argvArray)`. Where a value must cross into a
-  shell — the Windows no-Windows-Terminal fallback — it is base64-encoded and
-  decoded *inside* a fixed program, then applied as an argument array. Prompts
-  routinely contain quotes, `;`, `$(` and newlines, and a prompt can arrive from
-  the phone companion, so interpolating one is remote command execution.
-  This matters most for anything built on AppleScript, whose `do script` takes a
-  shell string. See PORTING.md §6.
-- **No OS permission prompt fires on the startup path.** Anything that needs an
-  Accessibility, Automation or Screen Recording grant must be triggered by an
-  explicit user action, and must degrade cleanly when denied. An overlay that asks
-  for screen access the moment it launches is indistinguishable from something
-  malicious.
-- **No native addons.** Runtime dependencies are exactly `ws`, enforced in CI. It
-  keeps the audit surface to code in this repository plus one well-known library.
+The plugin in `orca-plugin/` is optional. Orca runs code plugins as ordinary Node programs under
+your account, and its approval dialog says so. This one:
 
-### Hardening already in place
+- asks Orca for a single permission, `agent:read`, to be notified when an agent's status changes;
+- on each change, writes one line to the local named pipe `\\.\pipe\notch-orca-bridge`, containing
+  the terminal pane's id and its new state;
+- reads nothing back, has no permission to type into terminals, and does nothing else.
 
-For anyone auditing the Electron surface:
+Notch treats a message on that pipe as "look again" and nothing more. What it then shows comes from
+the `orca` command, not from the message. Another program on your machine writing to the pipe can
+therefore cause a wasted refresh, and nothing else.
 
-- `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`.
-- The preload exposes a hand-written API over `contextBridge`. There is no
-  generic `ipcRenderer.invoke` passthrough — every channel is named explicitly.
-- `will-navigate` and `setWindowOpenHandler` both deny, and `shell.openExternal`
-  accepts only `http:`, `https:`, and `mailto:`.
-- Deny-all permission handler on the default session, except clipboard writes.
-- CSP on the renderer document and as a real response header on the bridge.
-- The hook listener binds `127.0.0.1` only, requires a `timingSafeEqual` token,
-  rejects requests carrying an `Origin`, and requires a loopback `Host` (which
-  is what blocks DNS rebinding).
+Notch installs the plugin only when you choose **Connect the Orca plugin…**, and only after showing
+you the access Orca says it will grant. It copies two files to `%APPDATA%\Notch\orca-plugin` and
+points Orca at that folder.
 
-### Out of scope
+## Unsigned builds
 
-The app trusts the local user and anything already running as them. A
-compromised `claude` or `codex` binary, a malicious `~/.claude/settings.json`,
-or another process on your machine are all outside what this app can defend
-against.
+The installer and executable are not code-signed, because this project has no certificate. Windows
+SmartScreen warns on first run. Build from source, or check a downloaded installer against the
+`SHA256SUMS.txt` published with the release.
+
+## Reporting a problem
+
+Open an issue at <https://github.com/osaini/notch/issues>. If the problem could put other users at
+risk before it is fixed, say only that you have a security report and ask for a private channel.

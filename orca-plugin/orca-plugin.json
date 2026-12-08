@@ -1,0 +1,20 @@
+{
+  "manifestVersion": 2,
+  "id": "notch-bridge",
+  "name": "Notch",
+  "version": "1.0.0",
+  "description": "Tells the Notch overlay the moment an agent finishes or needs you, so it can ping you while Orca is out of view.",
+  "author": { "name": "Oaj Saini" },
+  "repository": "https://github.com/osaini/notch",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [{ "kind": "agent:read" }],
+  "contributes": {
+    "events": [{ "on": "agent.status.changed" }]
+  }
+}

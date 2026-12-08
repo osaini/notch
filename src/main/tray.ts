@@ -1,64 +1,65 @@
-import { Menu, Tray } from 'electron'
-import type { NotchColor } from '@shared/types'
-import { platform } from './platform'
+import { Menu, Tray, nativeImage } from 'electron'
+import type { AppSettings, NotchColor } from '@shared/types'
+import { STATUS_COLORS, renderTrayMark } from './trayRender'
 
-/**
- * The tray mark for a status colour.
- *
- * The pixel math is shared in `trayRender.ts`; the size, palette and
- * template-image decision are per-platform, because the Windows tray sits on
- * dark chrome while the macOS menu bar composites onto the wallpaper.
- */
+/** The Windows tray sits on dark chrome, so the mark carries its own backing. */
+const TRAY_BACKGROUND = '#171513'
+const TRAY_FOREGROUND = '#F4EFE7'
+
 export function trayImage(color: NotchColor): Electron.NativeImage {
-  return platform.tray.image(color)
+  const bitmap = renderTrayMark({
+    logicalSize: 16,
+    scale: 2,
+    background: TRAY_BACKGROUND,
+    foreground: TRAY_FOREGROUND,
+    status: STATUS_COLORS[color]
+  })
+  return nativeImage.createFromBitmap(bitmap.pixels, {
+    width: bitmap.width,
+    height: bitmap.height,
+    scaleFactor: bitmap.scaleFactor
+  })
 }
 
 export interface TrayActions {
-  onToggleHooks: () => void
-  onOpenSettings: () => void
-  onRefreshUsage: () => void
+  onToggleSound: (enabled: boolean) => void
+  onToggleAlwaysShow: (enabled: boolean) => void
+  onToggleLaunchAtLogin: (enabled: boolean) => void
+  /** Null when the plugin is already connected and there is nothing to offer. */
+  onConnectPlugin: () => void
   onQuit: () => void
 }
 
 /**
- * The overlay is frameless and skips the taskbar, so the tray icon is the only
- * way to reach install/uninstall and to quit.
+ * The notch is frameless, skips the taskbar, and is off screen whenever Orca is
+ * in view — so the tray icon is the one thing that is always reachable, and the
+ * only place its settings and Quit can live.
  */
 export class NotchTray {
   private tray: Tray | null = null
   private color: NotchColor = 'grey'
-  private hooksInstalled = false
-  private summary = 'No active sessions'
+  private summary = 'Starting'
+  private settings: AppSettings | null = null
+  private bridge = false
 
-  constructor(private actions: TrayActions) {}
+  constructor(private readonly actions: TrayActions) {}
 
   create(): void {
-    this.tray = new Tray(this.image(this.color))
+    this.tray = new Tray(trayImage(this.color))
     this.render()
   }
 
-  setColor(color: NotchColor, summary: string): void {
-    if (this.color === color && this.summary === summary) return
+  setStatus(color: NotchColor, summary: string, bridge: boolean): void {
+    if (this.color === color && this.summary === summary && this.bridge === bridge) return
+    if (this.color !== color) this.tray?.setImage(trayImage(color))
     this.color = color
     this.summary = summary
-    this.tray?.setImage(this.image(color))
+    this.bridge = bridge
     this.render()
   }
 
-  /**
-   * A template image is reduced to its alpha channel so macOS can recolour it,
-   * which would discard the status colour. Whether that trade is worth making is
-   * the platform's call, not this class's.
-   */
-  private image(color: NotchColor): Electron.NativeImage {
-    const image = trayImage(color)
-    if (platform.tray.template) image.setTemplateImage(true)
-    return image
-  }
-
-  setHooksInstalled(installed: boolean): void {
-    if (this.hooksInstalled === installed) return
-    this.hooksInstalled = installed
+  setSettings(settings: AppSettings): void {
+    this.settings = settings
     this.render()
   }
 
@@ -69,21 +70,34 @@ export class NotchTray {
 
   private render(): void {
     if (!this.tray) return
-    // macOS does not show tray tooltips at all. The summary is already the first
-    // (disabled) menu item, so there is nothing to replace it with.
-    if (platform.tray.supportsTooltip) {
-      this.tray.setToolTip(`Notch — ${this.summary}`)
-    }
+    this.tray.setToolTip(`Notch for Orca — ${this.summary}`)
+    const settings = this.settings
     this.tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: this.summary, enabled: false },
         { type: 'separator' },
         {
-          label: this.hooksInstalled ? 'Uninstall hooks' : 'Install hooks',
-          click: this.actions.onToggleHooks
+          label: 'Play sounds',
+          type: 'checkbox',
+          checked: settings?.sound ?? true,
+          click: (item) => this.actions.onToggleSound(item.checked)
         },
-        { label: 'Rescan usage', click: this.actions.onRefreshUsage },
-        { label: 'Reveal settings.json', click: this.actions.onOpenSettings },
+        {
+          label: 'Show even when Orca is visible',
+          type: 'checkbox',
+          checked: settings?.alwaysShow ?? false,
+          click: (item) => this.actions.onToggleAlwaysShow(item.checked)
+        },
+        {
+          label: 'Start with Windows',
+          type: 'checkbox',
+          checked: settings?.launchAtLogin ?? false,
+          click: (item) => this.actions.onToggleLaunchAtLogin(item.checked)
+        },
+        { type: 'separator' },
+        this.bridge
+          ? { label: 'Orca plugin connected', enabled: false }
+          : { label: 'Connect the Orca plugin…', click: this.actions.onConnectPlugin },
         { type: 'separator' },
         { label: 'Quit Notch', click: this.actions.onQuit }
       ])

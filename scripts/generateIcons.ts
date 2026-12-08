@@ -6,20 +6,13 @@
  * `icon.svg` changes, and commit the results — CI fails a PR that touches the SVG
  * without the raster outputs.
  *
- * This replaces `generateIcons.ps1`, which used System.Drawing and so could only
- * run on Windows — the one thing that hard-blocked a macOS checkout. It renders
- * under Electron rather than adding a rasterizer dependency: `sharp` is a native
- * addon with platform-specific prebuilds, and this project keeps its runtime
- * dependencies to exactly `ws` so there is nothing to recompile per platform.
- * Running a script under Electron is a pattern the repo already uses for
- * `test:tray-icons`.
+ * It renders under Electron rather than adding a rasterizer dependency: `sharp`
+ * is a native addon, and this project has no native addons and no runtime
+ * dependencies at all. Running a script under Electron is a pattern the repo
+ * already uses for `test:tray-icons`.
  *
- * The SVG is loaded rather than redrawn. `generateIcons.ps1` reimplemented the
- * artwork as GraphicsPath calls, which meant two sources of truth that could
- * drift silently.
- *
- * There is deliberately no .icns here: electron-builder derives the macOS icon
- * from a >=512px PNG using its bundled app-builder, cross-platform.
+ * The SVG is loaded rather than redrawn, so there is one source of truth for
+ * the artwork.
  */
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -27,7 +20,7 @@ import { BrowserWindow, app, nativeImage } from 'electron'
 
 /** The sizes Windows actually picks between, smallest to largest. */
 const ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-/** electron-builder wants at least 512 to derive a macOS .icns. */
+/** The PNG kept beside the .ico, for anything that wants a plain raster. */
 const PNG_SIZE = 512
 
 /**

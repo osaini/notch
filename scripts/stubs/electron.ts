@@ -4,14 +4,10 @@
  * the platform throws rather than pretending to work, so a test that strays out
  * of the pure parts fails loudly instead of asserting against a stub.
  *
- * This surface is wider than any single test needs, and deliberately so.
- * `src/main/platform/index.ts` statically imports BOTH platform trees so there
- * is exactly one `process.platform` decision in the app, which means esbuild
- * links `win32/*` and `darwin/*` into every bundled test that reaches the
- * platform barrel. A missing export here is not a runtime throw — it is
- * `error: No matching export in "scripts/stubs/electron.ts"`, a hard build
- * failure of the test script. Add to this file when a platform module starts
- * importing a new `electron` member.
+ * This surface is wider than any single test needs. A missing export here is
+ * not a runtime throw — it is `error: No matching export in
+ * "scripts/stubs/electron.ts"`, a hard build failure of the test script — so add
+ * to this file when a module under test starts importing a new `electron` member.
  */
 function unsupported(name: string): never {
   throw new Error(`electron stub: ${name} is not available outside electron`)
@@ -54,16 +50,7 @@ export const app = {
   relaunch: () => unsupported('app.relaunch'),
   on: () => unsupported('app.on'),
   once: () => unsupported('app.once'),
-  isPackaged: false,
-  /**
-   * Present but always throwing. On macOS this is an object and on Windows it is
-   * `undefined`, so platform code must reach it as `app.dock?.hide()`. Defining
-   * it here keeps that optional-chaining habit honest under test.
-   */
-  dock: {
-    hide: () => unsupported('app.dock.hide'),
-    show: () => unsupported('app.dock.show')
-  }
+  isPackaged: false
 }
 
 export const dialog = {

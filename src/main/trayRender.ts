@@ -1,11 +1,8 @@
 /**
  * The tray mark, as pure pixels.
  *
- * Deliberately free of `electron`: this is the one part of the tray both
- * platforms share, and keeping it importable without a running Electron is what
- * lets it be exercised directly. The platform tray modules wrap the result in a
- * `nativeImage` with their own size and palette — Windows wants a 16pt
- * dark-chrome badge, the macOS menu bar wants something else.
+ * Deliberately free of `electron`, so it can be exercised without a running
+ * app. `tray.ts` wraps the result in a `nativeImage`.
  */
 import type { NotchColor } from '@shared/types'
 
@@ -13,7 +10,6 @@ export const STATUS_COLORS: Record<NotchColor, string> = {
   green: '#6FB585',
   yellow: '#D9A93F',
   red: '#E2705A',
-  blue: '#7FA8D6',
   grey: '#736D60'
 }
 

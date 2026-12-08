@@ -7,16 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import type { ScreenEdge } from '../src/shared/types'
-import {
-  HARDWARE_PILL_LENGTH,
-  NotchWindow,
-  OVERLAY_HEIGHT,
-  OVERLAY_WIDTH,
-  visiblePillRegions
-} from '../src/main/windows'
-import { win32Platform } from '../src/main/platform/win32'
-import { parseDisplayCutouts } from '../src/main/platform/darwin/displayCutout'
-import type { OverlayIntegration } from '../src/main/platform/types'
+import { NotchWindow, OVERLAY_HEIGHT, OVERLAY_WIDTH } from '../src/main/windows'
 
 interface Point {
   x: number
@@ -31,26 +22,14 @@ interface Geometry {
     sticky?: ScreenEdge
   ): { edge: ScreenEdge; distance: number }
   fitPaint(paint: Point, edge: ScreenEdge): Point
-  hardwareGeometry(
-    position: { displayId: string | null; edge: ScreenEdge; offset: number },
-    display: Electron.Display
-  ): { width: number; height: number; cutout?: Electron.Rectangle } | null
   windowOriginFor(
     pillCentre: Point,
     edge: ScreenEdge,
-    display: Electron.Display,
-    geometry: { width: number; height: number }
+    display: { bounds: { x: number; y: number; width: number; height: number } }
   ): Point
 }
 
-/**
- * The overlay integration is injected rather than taken from the host platform,
- * for two reasons: the numbers below are the *Windows* thresholds and should stay
- * asserted on a macOS runner, and the fake display carries only `bounds`, so a
- * platform reading `workArea` would silently produce NaN geometry instead of a
- * failed assertion.
- */
-const geometry = new NotchWindow(win32Platform.overlay) as unknown as Geometry
+const geometry = new NotchWindow() as unknown as Geometry
 const display = { bounds: { x: 0, y: 0, width: 1920, height: 1080 } }
 
 const PILL_THICKNESS = 32
@@ -62,8 +41,8 @@ function edgeAt(point: Point, sticky?: ScreenEdge): ScreenEdge {
 }
 
 // --- Reaching a side edge from the top one --------------------------------
-// The point of the change: carrying the pill toward the left or right edge has
-// to hand it over, or that edge can never catch it the way top and bottom do.
+// Carrying the pill toward the left or right edge has to hand it over, or that
+// edge can never catch it the way top and bottom do.
 
 assert.equal(edgeAt({ x: 960, y: 40 }, 'top'), 'top', 'resting near the top stays on top')
 assert.equal(
@@ -71,11 +50,7 @@ assert.equal(
   'right',
   'carried down the right-hand side, the right edge takes over from the top'
 )
-assert.equal(
-  edgeAt({ x: 40, y: 200 }, 'top'),
-  'left',
-  'and symmetrically on the left'
-)
+assert.equal(edgeAt({ x: 40, y: 200 }, 'top'), 'left', 'and symmetrically on the left')
 assert.equal(
   edgeAt({ x: 960, y: 1040 }, 'top'),
   'bottom',
@@ -190,64 +165,32 @@ for (const edge of ['top', 'bottom', 'left', 'right'] as ScreenEdge[]) {
   }
 }
 
-// --- AppKit cutout conversion and hardware rail ----------------------------
+// --- The window stays on the display ---------------------------------------
+// The pill may park right at the end of an edge. The window that carries it is
+// wider than the pill, so it is held inside the display and the pill is drawn
+// off-centre within it — otherwise the open panel would hang off the screen.
 
-const appKitFixture = JSON.stringify([{
-  frame: { origin: { x: 0, y: 0 }, size: { width: 1512, height: 982 } },
-  safe: { top: 32, left: 0, bottom: 0, right: 0 },
-  left: { origin: { x: 0, y: 950 }, size: { width: 663, height: 32 } },
-  right: { origin: { x: 848, y: 950 }, size: { width: 664, height: 32 } }
-}])
-const [probe] = parseDisplayCutouts(appKitFixture)
-assert.deepEqual(probe, {
-  displayBounds: { x: 0, y: 0, width: 1512, height: 982 },
-  cutout: { x: 663, y: 0, width: 185, height: 32 }
-}, 'AppKit bottom-left coordinates map exactly to Electron screen coordinates')
-assert.deepEqual(parseDisplayCutouts('not json'), [], 'malformed probe output degrades safely')
-assert.deepEqual(parseDisplayCutouts('[]'), [], 'an unavailable screen list degrades safely')
-
-const notchedDisplay = {
-  id: 7,
-  bounds: probe.displayBounds,
-  workArea: { x: 0, y: 33, width: 1512, height: 891 }
-} as unknown as Electron.Display
-const notchedOverlay: OverlayIntegration = {
-  windowOptions: () => ({}),
-  pillArea: (target) => target.workArea,
-  displayCutout: () => ({ ...probe.cutout }),
-  afterCreate: () => undefined
-}
-const hardware = new NotchWindow(notchedOverlay) as unknown as Geometry
-const rail = hardware.hardwareGeometry(
-  { displayId: '7', edge: 'top', offset: 0.5 },
-  notchedDisplay
-)
-assert.deepEqual(rail, {
-  width: HARDWARE_PILL_LENGTH,
-  height: 32,
-  cutout: { x: 145, y: 0, width: 185, height: 32 }
-}, 'the 476-point rail reserves the exact 185-point local dead area')
 assert.deepEqual(
-  hardware.windowOriginFor({ x: 756, y: 16 }, 'top', notchedDisplay, rail!),
-  { x: 496, y: 0 },
-  'the overlay origin places the rail at screen x=518, y=0'
+  geometry.windowOriginFor({ x: 960, y: 16 }, 'top', display),
+  { x: 960 - OVERLAY_WIDTH / 2, y: 0 },
+  'a centred pill centres its window'
 )
-
-const railBounds = { x: 518, y: 0, width: 476, height: 32 }
-const cutoutBounds = { x: 663, y: 0, width: 185, height: 32 }
-assert.deepEqual(visiblePillRegions(railBounds, cutoutBounds), [
-  { x: 518, y: 0, width: 145, height: 32 },
-  { x: 848, y: 0, width: 146, height: 32 }
-], 'only the two visible wings participate in collapsed hover and drag')
-assert.equal(
-  hardware.hardwareGeometry({ displayId: '7', edge: 'top', offset: 0.25 }, notchedDisplay),
-  null,
-  'dragging away from top-centre restores compact geometry'
+assert.deepEqual(
+  geometry.windowOriginFor({ x: halfAlong, y: 16 }, 'top', display),
+  { x: 0, y: 0 },
+  'a pill at the far left keeps its window on the display'
 )
-assert.equal(
-  hardware.hardwareGeometry({ displayId: '7', edge: 'left', offset: 0.5 }, notchedDisplay),
-  null,
-  'side edges never inherit hardware geometry'
+assert.deepEqual(
+  geometry.windowOriginFor({ x: 1920 - halfAlong, y: 16 }, 'top', display),
+  { x: 1920 - OVERLAY_WIDTH, y: 0 },
+  'and at the far right'
+)
+// A second monitor to the left of the primary has negative coordinates.
+const secondary = { bounds: { x: -1920, y: 0, width: 1920, height: 1200 } }
+assert.deepEqual(
+  geometry.windowOriginFor({ x: -960, y: 16 }, 'top', secondary),
+  { x: -960 - OVERLAY_WIDTH / 2, y: 0 },
+  'a display left of the primary works the same way'
 )
 
 console.log('pill geometry: all assertions passed')
