@@ -461,11 +461,15 @@ p { margin: 0; }
 
 .options { display: flex; padding: 0 10px 4px; flex-direction: column; gap: 5px; }
 .options-context {
-  padding: 0 2px 2px;
-  color: var(--text-4);
-  font: 500 10px/1.3 'JetBrains Mono', monospace;
+  overflow: hidden;
+  padding: 0 2px;
+  color: var(--text-3);
+  font: 500 10px/1.45 'JetBrains Mono', monospace;
   letter-spacing: .02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
+.options-context:last-of-type { padding-bottom: 3px; }
 .option {
   display: flex;
   width: 100%;

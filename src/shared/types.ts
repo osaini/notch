@@ -31,6 +31,8 @@ export interface PromptMenu {
   /** Lines shown above the question, such as the tab strip of a multi-part ask. */
   context: string[]
   question: string
+  /** Lines between the question and the options, such as the command to approve. */
+  details: string[]
   options: PromptOption[]
   multi: boolean
   /** A multi-part ask that moves on with the right-arrow key. */

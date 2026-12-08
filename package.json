@@ -1,6 +1,6 @@
 {
   "name": "notch",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A notch for Orca: pings you when an agent finishes or needs you, while Orca is out of view",
   "main": "out/main/index.js",
   "author": "Oaj Saini",

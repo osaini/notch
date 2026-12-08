@@ -150,6 +150,124 @@ assert.deepEqual(
   'the menu is the list nearest the key legend'
 )
 
+// Two approvals in a row ask the same question with the same options. Only the
+// command tells them apart, so it has to be part of what a click is matched to.
+const proceed = (command: string): string[] => [
+  RULE,
+  ' Bash command',
+  `   ${command}`,
+  ' Do you want to proceed?',
+  ' ❯ 1. Yes',
+  '   2. No',
+  ' Esc to cancel'
+]
+const harmless = parsePromptMenu(proceed('git status'))
+const dangerous = parsePromptMenu(proceed('git push --force'))
+assert.equal(harmless?.question, dangerous?.question)
+assert.deepEqual(harmless?.context, ['Bash command', 'git status'])
+assert.notEqual(
+  harmless?.signature,
+  dangerous?.signature,
+  'a click meant for one command is never accepted for the next'
+)
+
+// --- Codex ------------------------------------------------------------------
+// Captured from Codex 0.162 and 0.174 in Orca. No rule above the prompt, key
+// hints after each option, and the question first with the command under it.
+
+const codexApproval = parsePromptMenu([
+  '› Create a file named notes.txt containing the word hi. Use a shell command.',
+  '• I’ll create the file in the current directory with a shell command.',
+  "    ▸ Running Set-Content -LiteralPath .\\notes.txt -Value 'hi' -NoNewline",
+  '  Would you like to run the following command?',
+  '  Environment: local',
+  '  Reason: May I create notes.txt in the current directory using the requested shell command?',
+  "  $ Set-Content -LiteralPath .\\notes.txt -Value 'hi' -NoNewline",
+  '› 1. Yes, proceed (y)',
+  '  2. Yes, and don\'t ask again for commands that start with `Set-Content -LiteralPath ".\\\\notes.txt" -Value hi -NoNewline` (p)',
+  '  3. No, and tell Codex what to do differently (esc)',
+  '  Press enter to confirm or esc to cancel'
+])
+assert.ok(codexApproval, 'a Codex approval is recognised without a rule above it')
+assert.equal(
+  codexApproval.question,
+  'Would you like to run the following command?',
+  'the question is the question, not the reason that also ends in a question mark'
+)
+assert.deepEqual(codexApproval.context, [], 'the transcript above the prompt is left out')
+assert.deepEqual(codexApproval.details, [
+  'Environment: local',
+  'Reason: May I create notes.txt in the current directory using the requested shell command?',
+  "$ Set-Content -LiteralPath .\\notes.txt -Value 'hi' -NoNewline"
+])
+assert.deepEqual(
+  codexApproval.options.map((option) => [option.key, option.label]),
+  [
+    ['1', 'Yes, proceed'],
+    ['2', 'Yes, and don\'t ask again for commands that start with `Set-Content -LiteralPath ".\\\\notes.txt" -Value hi -NoNewline`'],
+    ['3', 'No, and tell Codex what to do differently']
+  ],
+  'key hints are dropped from the labels'
+)
+assert.ok(
+  codexApproval.options.every((option) => !option.needsTyping),
+  'declining is an answer in itself, even though Codex then invites a note'
+)
+
+const codexQuestion = parsePromptMenu([
+  '  Worked for 26s • 1:28 PM',
+  '› Before planning, ask me which color I prefer, with options Red, Green and Blue.',
+  '  Question 1/1 (1 unanswered)',
+  '  Which color do you prefer?',
+  '  › 1. Red                Choose red.',
+  '    2. Green              Choose green.',
+  '    3. Blue               Choose blue.',
+  '    4. None of the above  Optionally, add details in notes (tab)',
+  '  tab to add notes | enter to submit answer | esc to interrupt'
+])
+assert.ok(codexQuestion, "Codex's own question screen is recognised")
+assert.equal(codexQuestion.question, 'Which color do you prefer?')
+assert.deepEqual(codexQuestion.context, ['Question 1/1 (1 unanswered)'])
+assert.deepEqual(codexQuestion.details, [])
+assert.deepEqual(
+  codexQuestion.options.map((option) => [option.key, option.label, option.description]),
+  [
+    ['1', 'Red', 'Choose red.'],
+    ['2', 'Green', 'Choose green.'],
+    ['3', 'Blue', 'Choose blue.'],
+    ['4', 'None of the above', 'Optionally, add details in notes (tab)']
+  ],
+  'a description on the option line is split from the label'
+)
+assert.ok(codexQuestion.options.every((option) => !option.needsTyping))
+
+// Codex shows "esc to interrupt" under its transcript the whole time it works.
+// A numbered list in its reply must not turn into buttons.
+assert.equal(
+  parsePromptMenu([
+    '› What should I do first?',
+    '• Here is the order I would take:',
+    '  1. Read the parser',
+    '  2. Write the failing test',
+    '  3. Fix it',
+    '• Working (12s • esc to interrupt)',
+    '› Ask Codex to do anything'
+  ]),
+  null,
+  'a list with no highlighted row is not a menu'
+)
+assert.equal(
+  parsePromptMenu([
+    '• Created notes.txt containing hi.',
+    '  Worked for 26s • 1:28 PM',
+    '› Ask Codex to do anything',
+    '  GPT-5.6 medium · ~\\src\\app · Create hi test file',
+    '  ? for shortcuts'
+  ]),
+  null,
+  'an idle Codex is not a prompt'
+)
+
 // --- Things that are not a prompt -------------------------------------------
 
 assert.equal(

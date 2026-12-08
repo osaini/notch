@@ -8,7 +8,7 @@ import type {
   PromptMenu,
   SoundKind
 } from '@shared/types'
-import { AttentionTracker, readableName, type TrackerOutput } from './attention'
+import { AttentionTracker, tidyTitle, type TrackerOutput } from './attention'
 import { OrcaCli, OrcaCliError, type OrcaTerminal } from './cli'
 import { parsePromptMenu } from './promptMenu'
 import { raiseOrcaWindow, type OrcaWindowState } from './orcaWindow'
@@ -118,7 +118,7 @@ export class OrcaMonitor extends EventEmitter {
       const entry = this.menus.get(item.paneKey)
       return {
         ...item,
-        title: readableName(this.terminals.get(item.paneKey)?.title) || item.title,
+        title: tidyTitle(this.terminals.get(item.paneKey)?.title, item.agent) || item.title,
         menu: item.kind === 'needs-you' ? entry?.menu ?? null : null,
         menuState: item.kind === 'needs-you' ? entry?.state ?? 'loading' : 'none'
       }

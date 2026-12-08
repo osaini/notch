@@ -19,6 +19,7 @@ export interface RawAgent {
   conversationName?: string | null
   lastAssistantMessage?: string | null
   toolName?: string | null
+  toolInput?: string | null
   interrupted?: boolean
   stateStartedAt?: number
   hasLivePty?: boolean
@@ -50,9 +51,13 @@ export type Phase = 'needs-you' | 'working' | 'done'
  * disagree, and the case that matters is a declined approval: Claude Code goes
  * back to its prompt, but the hook state stays `waiting` because no hook fires
  * for "the user said no". Left alone that would hold the notch red over a
- * terminal that wants nothing. So a newer program report that the agent is no
- * longer blocked wins over a hook state that says it is — and, the other way,
- * a newer report that it is blocked wins over a hook state that says it is not.
+ * terminal that wants nothing. So a newer program report that the agent is at
+ * rest wins over a hook state that says it is blocked — and, the other way, a
+ * newer report that it is blocked wins over a hook state that says it is not.
+ *
+ * A newer report of `working` does not clear a block. Not every agent says
+ * when it is blocked, and one that keeps reporting progress while a prompt is
+ * up must not be able to hide that prompt; the next hook clears it soon enough.
  */
 export function phaseOf(agent: RawAgent): Phase {
   const program = agent.programStatus
@@ -63,26 +68,60 @@ export function phaseOf(agent: RawAgent): Phase {
 
   if (programIsNewer) {
     if (program?.state === 'blocked') return 'needs-you'
-    if (hookBlocked) return program?.state === 'working' ? 'working' : 'done'
+    if (hookBlocked && (program?.state === 'idle' || program?.state === 'done')) return 'done'
   }
   if (hookBlocked) return 'needs-you'
   return agent.state === 'working' ? 'working' : 'done'
 }
 
+function clip(line: string, max: number): string {
+  return line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line
+}
+
+/** The first line of an agent's reply, with its Markdown markup taken off. */
 function firstLine(text: string | null | undefined, max = 160): string {
-  if (!text) return ''
-  const line = text
+  const line = (text ?? '')
     .split(/\r?\n/)
     .map((part) => part.replace(/[*_`#>]+/g, '').trim())
     .find((part) => part.length > 0)
-  if (!line) return ''
-  return line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line
+  return line ? clip(line, max) : ''
+}
+
+/** The first line of a command or status message, verbatim: `_` and `>` matter there. */
+function plainLine(text: string | null | undefined, max = 160): string {
+  const line = (text ?? '')
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0)
+  return line ? clip(line, max) : ''
 }
 
 /** Angle-bracket wrappers are harness plumbing, never something a person named. */
 export function readableName(name: string | null | undefined): string {
   const value = (name ?? '').trim()
   return value.startsWith('<') ? '' : value
+}
+
+/** The tools each agent uses to put a question to the user: Claude Code's, then Codex's. */
+const QUESTION_TOOLS = new Set(['AskUserQuestion', 'request_user_input'])
+
+/**
+ * A terminal tab's title, made fit to show as a card's heading.
+ *
+ * Claude Code sets the title to a summary of the task, which is exactly what is
+ * wanted. Codex sets it to `<task> | <folder>`, and while it waits on you puts a
+ * blinking `[ ! ] Action Required | ` in front. The card already says that it
+ * needs you and where it is, so only the task is kept.
+ */
+export function tidyTitle(title: string | null | undefined, agent: string): string {
+  let value = readableName(title)
+    .replace(/^\[[^\]]{0,4}\]\s*/, '')
+    .replace(/^Action Required\s*\|\s*/i, '')
+  if (agent === 'codex') {
+    const parts = value.split(' | ')
+    if (parts.length > 1) value = parts.slice(0, -1).join(' | ')
+  }
+  return value.trim()
 }
 
 function detailFor(agent: RawAgent, kind: AttentionKind): string {
@@ -93,8 +132,13 @@ function detailFor(agent: RawAgent, kind: AttentionKind): string {
   if (question?.[1]) return question[1]
   const approval = /^approve\s+(.*)$/.exec(message)
   if (approval?.[1]) return `Allow ${approval[1]}`
-  if (message) return firstLine(message)
-  if (agent.toolName && agent.toolName !== 'AskUserQuestion') return `Allow ${agent.toolName}`
+  if (message) return plainLine(message)
+  // Codex before 0.163 reports no message of its own; Orca's hooks still carry
+  // the tool and what it was called with.
+  if (agent.toolName && !QUESTION_TOOLS.has(agent.toolName)) {
+    const input = plainLine(agent.toolInput)
+    return input ? `Allow ${agent.toolName}: ${input}` : `Allow ${agent.toolName}`
+  }
   return 'Waiting for your answer'
 }
 

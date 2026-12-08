@@ -70,6 +70,13 @@ function age(since: number, now: number): string {
   return hours < 24 ? `${hours}h` : `${Math.round(hours / 24)}d`
 }
 
+/** Orca's agent ids are lowercase; anything unrecognised is shown as it comes. */
+function agentName(agent: string): string {
+  if (agent === 'claude') return 'Claude'
+  if (agent === 'codex') return 'Codex'
+  return agent
+}
+
 function Card({
   item,
   now,
@@ -124,7 +131,7 @@ function Card({
           <strong>{item.workspace}</strong>
           {item.repo && item.repo !== item.workspace && <span>{item.repo}</span>}
         </span>
-        <span className="card-age">{age(item.since, now)}</span>
+        <span className="card-age">{agentName(item.agent)} · {age(item.since, now)}</span>
         {item.title && <span className="card-title">{item.title}</span>}
         {(menu?.question || item.detail) && (
           <span className="card-detail">{menu?.question || item.detail}</span>
@@ -133,7 +140,11 @@ function Card({
 
       {item.kind === 'needs-you' && menu && (
         <div className="options">
-          {menu.context.length > 0 && <p className="options-context">{menu.context.join('  ·  ')}</p>}
+          {[...menu.context, ...menu.details].map((line, index) => (
+            // The command or file being decided on. One line each, cut short:
+            // the terminal is one click away for anyone who needs all of it.
+            <p key={index} className="options-context" title={line}>{line}</p>
+          ))}
           {menu.options.map((option) => (
             <button
               key={option.key}

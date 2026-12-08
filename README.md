@@ -18,9 +18,10 @@ When you can see Orca, the notch stays away.
   one means an agent is asking you something.
 - **One list.** Hover the pill and it drops down to show the terminals that need you: the Orca
   workspace, the terminal's title, and the question or the agent's last reply.
-- **Clickable answers.** When Claude Code asks a question or wants approval, the options appear as
-  buttons. Clicking one types that option's number into the terminal, exactly as you would in Orca.
-  A new question opens the list by itself for a few seconds.
+- **Clickable answers.** When Claude Code or Codex asks a question or wants approval, the options
+  appear as buttons, with the command or file being approved shown above them. Clicking one types
+  that option's number into the terminal, exactly as you would in Orca. A new question opens the
+  list by itself for a few seconds.
 - **Jump to the terminal.** Click a card to bring Orca to the front with that terminal showing.
 
 The pill is red when something needs you, green when something finished, yellow while agents are
@@ -30,7 +31,8 @@ working, and grey otherwise. Drag it to move it to another edge or another monit
 
 - Windows 10 or 11.
 - [Orca](https://github.com/stablyai/orca), with its `orca` command installed (the Orca installer
-  does this). Tested with Orca 1.4.247; the plugin needs 1.4.246 or newer.
+  does this). Tested with Orca 1.4.247, Claude Code 2.1 and Codex 0.162 and 0.174; the plugin
+  needs Orca 1.4.246 or newer.
 - Node 22 or newer, to build.
 
 ## Install
@@ -97,9 +99,11 @@ counts as hidden.
 
 ## Limits
 
-- **Clickable answers are for Claude Code.** Other agents still ping and can be opened in Orca, but
-  their prompts are not turned into buttons unless they draw the same kind of numbered menu.
+- **Clickable answers are tested with Claude Code and Codex.** Every agent Orca tracks pings and
+  can be opened in Orca. Its prompts become buttons only if it draws them the way those two do: a
+  numbered menu with one row highlighted and a line of key hints under it.
 - **Options that need typing open Orca.** "Type something else" cannot be answered from the notch.
+  Nor can the note Codex lets you attach to an answer.
 - **Tested with local agents.** Agents Orca runs on SSH hosts or paired machines have not been
   tried.
 - **Windows only.**

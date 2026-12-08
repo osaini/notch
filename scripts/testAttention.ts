@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import {
   AttentionTracker,
   phaseOf,
+  tidyTitle,
   type RawAgent,
   type RawWorktree
 } from '../src/main/orca/attention'
@@ -88,8 +89,36 @@ assert.equal(
     stateStartedAt: 5_000,
     programStatus: { state: 'working', observedAt: 6_000 }
   })),
-  'working',
-  'an approval granted in the terminal shows as working before the next hook'
+  'needs-you',
+  'an agent that reports progress while a prompt is up cannot hide the prompt'
+)
+
+// Captured: Codex 0.174 at an approval. It reports its own block, like Claude.
+assert.equal(
+  phaseOf(agent({
+    agentType: 'codex',
+    state: 'waiting',
+    toolName: 'Bash',
+    stateStartedAt: 1796758217013,
+    programStatus: { state: 'blocked', kind: 'permission', observedAt: 1796758217068 }
+  })),
+  'needs-you'
+)
+// Captured: Codex 0.162 at the same prompt. It reports nothing of its own.
+assert.equal(
+  phaseOf(agent({ agentType: 'codex', state: 'waiting', toolName: 'Bash', programStatus: null })),
+  'needs-you'
+)
+// Captured: Codex after the command was declined. Orca ends the turn itself.
+assert.equal(
+  phaseOf(agent({
+    agentType: 'codex',
+    state: 'done',
+    interrupted: true,
+    stateStartedAt: 1796758252809,
+    programStatus: { state: 'idle', observedAt: 1796758252970 }
+  })),
+  'done'
 )
 assert.equal(
   phaseOf(agent({
@@ -203,6 +232,45 @@ assert.equal(
   })])])
   assert.deepEqual(out.cues, ['needs-you'], 'a second prompt pings again')
   assert.equal(out.items[0].detail, 'Allow Write: C:\\src\\notes.md')
+}
+
+// Codex, as Orca reports it: no message from the program, but the tool and its
+// input from Orca's hooks.
+{
+  const tracker = new AttentionTracker()
+  hidden(tracker, [worktree([agent({ agentType: 'codex', state: 'working' })])], true)
+  let out = hidden(tracker, [worktree([agent({
+    agentType: 'codex',
+    state: 'waiting',
+    stateStartedAt: 3_000,
+    toolName: 'Bash',
+    toolInput: "Set-Content -LiteralPath '.\\notes.txt' -Value 'hi' -NoNewline"
+  })])])
+  assert.deepEqual(out.cues, ['needs-you'], 'a Codex approval pings like any other')
+  assert.equal(out.items[0].agent, 'codex')
+  assert.equal(
+    out.items[0].detail,
+    "Allow Bash: Set-Content -LiteralPath '.\\notes.txt' -Value 'hi' -NoNewline",
+    'the command comes from the hook when the program sends no message'
+  )
+
+  out = hidden(tracker, [worktree([agent({
+    agentType: 'codex',
+    state: 'waiting',
+    stateStartedAt: 3_000,
+    toolName: 'request_user_input',
+    toolInput: null
+  })])])
+  assert.equal(out.items[0].detail, 'Waiting for your answer', "Codex's question tool is not an approval")
+
+  out = hidden(tracker, [worktree([agent({
+    agentType: 'codex',
+    state: 'done',
+    stateStartedAt: 4_000,
+    lastAssistantMessage: 'Created `notes.txt` containing `hi`.'
+  })])])
+  assert.deepEqual(out.cues, ['ready'], 'and a Codex turn finishing pings too')
+  assert.equal(out.items[0].detail, 'Created notes.txt containing hi.')
 }
 
 // Needs-you sorts above ready, however recent the ready one is.
@@ -328,5 +396,20 @@ assert.equal(
   })])])
   assert.equal(out.items[0].title, 'Rename the helper')
 }
+
+// --- Titles -----------------------------------------------------------------
+// Captured from `orca terminal list`: Codex writes its status into the tab title.
+
+assert.equal(
+  tidyTitle('[ ! ] Action Required | Create notch-codex-test.txt | coney', 'codex'),
+  'Create notch-codex-test.txt'
+)
+assert.equal(tidyTitle('[ . ] Action Required | Fix the parser | app', 'codex'), 'Fix the parser')
+assert.equal(tidyTitle('Create notch-codex-test.txt | coney', 'codex'), 'Create notch-codex-test.txt')
+assert.equal(tidyTitle('coney', 'codex'), 'coney', 'a title with only the folder is left alone')
+assert.equal(tidyTitle('Color preference question', 'claude'), 'Color preference question')
+assert.equal(tidyTitle('Compare A | B layouts', 'claude'), 'Compare A | B layouts', "only Codex's titles end in the folder")
+assert.equal(tidyTitle('<local-command-caveat>…', 'claude'), '')
+assert.equal(tidyTitle(null, 'codex'), '')
 
 console.log('attention: all assertions passed')
